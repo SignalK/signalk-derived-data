@@ -75,6 +75,8 @@ Planet names are `mercury`, `venus`, `mars`, `jupiter`, and `saturn`. All angles
 - **Depth below keel** from `depth.belowSurface` + `design.draft.maximum`
 - **Depth below keel** from `depth.belowTransducer` + `depth.transducerToKeel`
 - **Depth below surface** from `depth.belowKeel` + `design.draft.maximum`
+- **Depth below transducer** from `depth.belowSurface` − `depth.surfaceToTransducer`
+  (or a configured transducer offset when that path is not set)
 
 ### Wind
 

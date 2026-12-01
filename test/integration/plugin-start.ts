@@ -141,6 +141,37 @@ describe('plugin.start() stream pipeline', function () {
     }, 150)
   })
 
+  it('starts and emits belowTransducer from belowSurface (depthBelowTransducer)', (done) => {
+    const { app, handled } = makeApp({
+      'environment.depth.surfaceToTransducer.value': 0.5
+    })
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+
+    plugin.start({
+      traffic: { notificationZones: [] },
+      depth: { belowTransducer: true }
+    })
+
+    app.streambundle.getSelfStream('environment.depth.belowSurface').push(10)
+
+    setTimeout(() => {
+      try {
+        // 10 - 0.5 = 9.5
+        handled.length.should.be.greaterThan(0)
+        const values = handled[0].updates[0].values
+        values.should.deep.equal([
+          { path: 'environment.depth.belowTransducer', value: 9.5 }
+        ])
+        plugin.stop()
+        done()
+      } catch (e) {
+        plugin.stop()
+        done(e as Error)
+      }
+    }, 100)
+  })
+
   it('honours default_ttl > 0 by using the throttling skip_function', (done) => {
     const { app, handled } = makeApp()
     // eslint-disable-next-line @typescript-eslint/no-require-imports
