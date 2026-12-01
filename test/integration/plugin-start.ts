@@ -166,6 +166,7 @@ describe('plugin.start() stream pipeline', function () {
         plugin.stop()
         done()
       } catch (e) {
+        plugin.stop()
         done(e as Error)
       }
     }, 100)
