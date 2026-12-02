@@ -1025,3 +1025,123 @@ describe('cpa_tcpa — target position age', () => {
     unknown.timeTo.should.be.closeTo(120, 0.5)
   })
 })
+
+describe('cpa_tcpa — own course or speed missing (#299)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const calcFactory: any = require('../src/calcs/cpa_tcpa')
+
+  const M_PER_DEG = (6378137 * Math.PI) / 180
+  const SOUTH = Math.PI
+
+  // A vessel 1112 m north and 100 m east of the origin, heading south at
+  // 5 m/s: it passes 100 m from a boat stopped at the origin in 222.4 s.
+  function southbound(): any {
+    const now = new Date().toISOString()
+    return {
+      other: {
+        mmsi: '230000001',
+        navigation: {
+          position: {
+            value: { latitude: 1112 / M_PER_DEG, longitude: 100 / M_PER_DEG },
+            timestamp: now
+          },
+          courseOverGroundTrue: { value: SOUTH, timestamp: now },
+          speedOverGround: { value: 5, timestamp: now }
+        }
+      }
+    }
+  }
+
+  function setup(vessels: any, handled: any[] = []): any {
+    const app = {
+      debug: () => {},
+      error: () => {},
+      selfId: 'self',
+      handleMessage: (_: unknown, delta: unknown) => handled.push(delta),
+      getPath: (p: string) => getPath({ vessels }, p),
+      getSelfPath: () => undefined
+    }
+    return calcFactory(
+      app,
+      makePlugin({
+        traffic: {
+          range: -1,
+          distanceToSelf: true,
+          timelimit: 30,
+          sendNotifications: true,
+          notificationZones: [
+            { range: 1852, timeLimit: 600, level: 'alert', active: true }
+          ]
+        }
+      })
+    )
+  }
+
+  function valuesAt(deltas: any[], path: string): any[] {
+    return deltas
+      .flatMap((d: any) => d.updates.flatMap((u: any) => u.values))
+      .filter((v: any) => v.path === path)
+  }
+
+  function alarms(deltas: any[]): any[] {
+    return valuesAt(deltas, 'notifications.navigation.closestApproach.other')
+  }
+
+  const origin = { latitude: 0, longitude: 0 }
+
+  it('seeds own course and speed with null so it runs on position alone', () => {
+    const calc = setup({})
+    calc.defaults.should.deep.equal([undefined, null, null])
+  })
+
+  it('computes CPA for a stopped boat with no course', () => {
+    const out = setup(southbound()).calculator(origin, null, 0)
+    const cpa = valuesAt(out, 'navigation.closestApproach')[0].value
+    cpa.distance.should.be.closeTo(100, 1)
+    cpa.timeTo.should.be.closeTo(222.4, 0.5)
+    alarms(out)[0].value.state.should.equal('alert')
+  })
+
+  it('gives the same CPA at speed 0 whatever the own course', () => {
+    const results = [null, 0, 2].map(
+      (cog) =>
+        valuesAt(
+          setup(southbound()).calculator(origin, cog, 0),
+          'navigation.closestApproach'
+        )[0].value
+    )
+    results[1].should.deep.equal(results[0])
+    results[2].should.deep.equal(results[0])
+  })
+
+  it('sends distanceToSelf but no CPA when own speed is missing', () => {
+    const handled: any[] = []
+    const out = setup(southbound(), handled).calculator(origin, null, null)
+    valuesAt(handled, 'navigation.distanceToSelf')[0].value.should.be.closeTo(
+      1116,
+      2
+    )
+    out.should.deep.equal([])
+  })
+
+  it('sends distanceToSelf but no CPA when moving with no course', () => {
+    const handled: any[] = []
+    const out = setup(southbound(), handled).calculator(origin, null, 3)
+    valuesAt(handled, 'navigation.distanceToSelf').should.have.length(1)
+    out.should.deep.equal([])
+  })
+
+  it('clears an earlier CPA and its alarm when own course is lost', () => {
+    const vessels = southbound()
+    const calc = setup(vessels)
+    const first = calc.calculator(origin, 0, 3)
+    alarms(first)[0].value.state.should.equal('alert')
+    // The server now holds the CPA that was sent.
+    vessels.other.navigation.closestApproach = {
+      value: valuesAt(first, 'navigation.closestApproach')[0].value
+    }
+    const out = calc.calculator(origin, null, 3)
+    expect(valuesAt(out, 'navigation.closestApproach')[0].value).to.equal(null)
+    alarms(out)[0].value.state.should.equal('normal')
+  })
+})

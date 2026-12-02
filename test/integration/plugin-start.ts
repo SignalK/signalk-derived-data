@@ -331,6 +331,85 @@ describe('plugin.start() stream pipeline', function () {
     }, 5100) // cpa_tcpa uses debounceDelay: 5000 ms
   }).timeout(10000)
 
+  describe('cpa_tcpa with no own course (#299)', function () {
+    // A vessel ~1112 m north and 100 m east heading south at 5 m/s.
+    function startCpa(): { app: any; handled: any[]; plugin: any } {
+      const { app, handled } = makeApp()
+      const now = new Date().toISOString()
+      const vessels = {
+        other: {
+          navigation: {
+            position: {
+              value: { latitude: 0.01, longitude: 0.0009 },
+              timestamp: now
+            },
+            courseOverGroundTrue: { value: Math.PI, timestamp: now },
+            speedOverGround: { value: 5, timestamp: now }
+          }
+        }
+      }
+      app.getPath = (p: string) => getPath({ vessels }, p)
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const plugin = require('../../src')(app)
+      plugin.start({
+        traffic: {
+          range: -1,
+          distanceToSelf: true,
+          timelimit: 30,
+          sendNotifications: false,
+          notificationZones: [],
+          CPA: true
+        }
+      })
+      return { app, handled, plugin }
+    }
+
+    function valuesFor(handled: any[], path: string): any[] {
+      return handled
+        .filter((d: any) => d.context === 'vessels.other')
+        .flatMap((d: any) => d.updates.flatMap((u: any) => u.values))
+        .filter((v: any) => v.path === path)
+    }
+
+    it('computes CPA at anchor when own speed is 0 and course never arrives', (done) => {
+      const { app, handled, plugin } = startCpa()
+      app.streambundle.getSelfStream('navigation.speedOverGround').push(0)
+      app.streambundle
+        .getSelfStream('navigation.position')
+        .push({ latitude: 0, longitude: 0 })
+      setTimeout(() => {
+        try {
+          valuesFor(handled, 'navigation.distanceToSelf').should.have.length(1)
+          const cpa = valuesFor(handled, 'navigation.closestApproach')[0]
+          cpa.value.distance.should.be.closeTo(100, 1)
+          plugin.stop()
+          done()
+        } catch (e) {
+          plugin.stop()
+          done(e as Error)
+        }
+      }, 100)
+    })
+
+    it('still sends distanceToSelf when own course and speed never arrive', (done) => {
+      const { app, handled, plugin } = startCpa()
+      app.streambundle
+        .getSelfStream('navigation.position')
+        .push({ latitude: 0, longitude: 0 })
+      setTimeout(() => {
+        try {
+          valuesFor(handled, 'navigation.distanceToSelf').should.have.length(1)
+          valuesFor(handled, 'navigation.closestApproach').should.have.length(0)
+          plugin.stop()
+          done()
+        } catch (e) {
+          plugin.stop()
+          done(e as Error)
+        }
+      }, 100)
+    })
+  })
+
   it('stamps the derived delta with the source timestamp (single input)', (done) => {
     // Derived deltas must not be left unstamped. The server would
     // otherwise assign the current wall-clock time, which (a) makes
