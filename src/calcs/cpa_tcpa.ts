@@ -110,6 +110,10 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
       'navigation.courseOverGroundTrue',
       'navigation.speedOverGround'
     ],
+    // Own course and speed start as null so the calc runs as soon as there
+    // is a position. The combined stream otherwise waits for all three, and
+    // a GNSS with no course solution (often at anchor) never sends COG.
+    defaults: [undefined, null, null],
     properties: {
       distanceToSelf: {
         type: 'boolean',
@@ -201,8 +205,8 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
     },
     calculator: function (
       selfPosition: { latitude: number; longitude: number },
-      selfCourse: number,
-      selfSpeed: number
+      selfCourse: number | null,
+      selfSpeed: number | null
     ) {
       const traffic = (plugin.properties?.traffic ?? {}) as {
         range: number
@@ -239,11 +243,15 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
       const selfLat = selfPosition.latitude
       const selfLon = selfPosition.longitude
       const cosSelfLat = Math.cos((selfLat * Math.PI) / 180)
-      const selfCourseDeg = geoutils.radToDeg(selfCourse)
+      // At speed 0 own course has no effect on CPA, so a missing course is
+      // fine. Otherwise CPA needs both; without them only distanceToSelf
+      // is sent.
+      const selfMotionKnown =
+        selfSpeed != null && (selfCourse != null || selfSpeed === 0)
       const selfVessel: VesselLike = {
         location: { lon: selfLon, lat: selfLat },
-        speed: selfSpeed, // meters/second
-        heading: selfCourseDeg // degrees
+        speed: selfSpeed ?? 0, // meters/second
+        heading: selfCourse != null ? geoutils.radToDeg(selfCourse) : 0 // degrees
       }
       const vesselList = app.getPath('vessels') as
         Record<string, unknown> | undefined
@@ -287,6 +295,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
               courseOverGroundTrue?: { value?: number; timestamp?: string }
               speedOverGround?: { value?: number; timestamp?: string }
               distanceToSelf?: { value?: number | null }
+              closestApproach?: { value?: unknown }
             }
           | undefined
         if (!nav) {
@@ -389,6 +398,21 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
             app.debug('distance outside range, dont calculate')
             continue
           } // if distance outside range, don't calculate
+
+          if (!selfMotionKnown) {
+            app.debug('own course or speed unknown, not calculating CPA')
+            if (nav.closestApproach?.value != null) {
+              deltas.push({
+                context: 'vessels.' + vessel,
+                updates: [
+                  {
+                    values: [CPA_TCPA(null, null)]
+                  }
+                ]
+              })
+            }
+            continue
+          }
 
           if (
             positionStaleForCpa ||
