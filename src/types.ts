@@ -16,7 +16,7 @@ export type { Position } from '@signalk/server-api'
 
 // Bacon.js stream shape reduced to the methods the plugin uses. Both
 // baconjs 1.x and 3.x expose these, which is why the plugin avoids
-// requiring baconjs directly (see `combineStreamsWith` in index.ts).
+// requiring baconjs directly (see `combineStreams` in index.ts).
 export interface BaconStream<T = unknown> {
   toProperty: (seed?: T) => BaconProperty<T>
   map: <U>(fn: (value: T) => U) => BaconStream<U>
@@ -89,6 +89,10 @@ export interface Calculation {
   debounceDelay?: number
   ttl?: number
   properties?: Record<string, unknown> | (() => Record<string, unknown>)
+  // Set on a calc that is being phased out. Where it is still enabled
+  // it keeps running; otherwise its option is replaced in the config
+  // schema by this note, so it can no longer be turned on.
+  retiredNote?: string
   calculator: CalculatorFn
   // Paths the calculator writes. An entry may also be a branch (such as
   // `environment.moon`) that covers every path below it.

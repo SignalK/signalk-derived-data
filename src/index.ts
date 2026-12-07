@@ -52,27 +52,32 @@ import {
 } from './auto'
 import type { AutoStatus, Instances, Mode } from './auto'
 
-// Combine N streams into a single Property whose values are fn(v1, v2, ...vN),
-// using only the instance-method .combine(other, fn) that exists on both
-// baconjs 1.x and 3.x. Avoids require('baconjs') in the plugin so that
-// the plugin never carries its own Bacon copy: all stream operations run on
-// the Bacon instance the host signalk-server created the streams with.
+// Combine N streams into a single Property whose values are the argument
+// arrays [v1, v2, ...vN], using only the instance-method .combine(other, fn)
+// that exists on both baconjs 1.x and 3.x. Avoids require('baconjs') in the
+// plugin so that the plugin never carries its own Bacon copy: all stream
+// operations run on the Bacon instance the host signalk-server created the
+// streams with.
+//
+// The calculator is deliberately NOT applied here. plugin.start() debounces
+// these argument arrays first and only then calls the calculator, so an
+// expensive calculator (sun/moon/celestial) runs at most once per
+// debounceDelay instead of on every input update.
 //
 // The seed of the reduce calls .toProperty() so the result is always a
 // Property even when there is only one input stream (no .combine call to
 // implicitly lift it). Downstream callers depend on .changes(), which is a
 // Property-only method.
-function combineStreamsWith(
-  streams: Array<BaconStream<unknown> | BaconProperty<unknown>>,
-  fn: (...args: unknown[]) => unknown
-): BaconProperty<unknown> {
+function combineStreams(
+  streams: Array<BaconStream<unknown> | BaconProperty<unknown>>
+): BaconProperty<unknown[]> {
   // Seed the reduce with streams[0] lifted to a Property<unknown[]> so
   // the running accumulator never holds null. Iterating streams.slice(1)
   // avoids the null-seeded branch that needed a `!` non-null assertion
   // and would have crashed downstream as `null.map` if a caller ever
   // passed an empty stream list.
   if (streams.length === 0) {
-    throw new Error('combineStreamsWith requires at least one stream')
+    throw new Error('combineStreams requires at least one stream')
   }
   const first = streams[0]!.toProperty().map((v: unknown): unknown[] => [v])
   return streams
@@ -84,7 +89,6 @@ function combineStreamsWith(
         ) as BaconProperty<unknown[]>,
       first
     )
-    .map((args: unknown[]) => fn.apply(null, args))
 }
 
 const defaultEngines = 'port, starboard'
@@ -299,13 +303,7 @@ const createPlugin = function (app: ServerApp): PluginState {
     const enabled: Calculation[] = []
 
     calculations.forEach((calculation) => {
-      if (calculation.group) {
-        const group = props[calculation.group] as
-          Record<string, unknown> | undefined
-        if (!group || !group[calculation.optionKey]) {
-          return
-        }
-      } else if (!props[calculation.optionKey]) {
+      if (!isCalcEnabled(calculation, props)) {
         return
       }
       enabled.push(calculation)
@@ -359,14 +357,31 @@ const createPlugin = function (app: ServerApp): PluginState {
       return stream
     })
 
-    const combined = combineStreamsWith(
-      selfStreams,
-      calculation.calculator as (...args: unknown[]) => unknown
-    )
-    const changes = combined.changes!()
+    const calculator = calculation.calculator as (...args: unknown[]) => unknown
+    // A calculator that throws must not take the stream down with it.
+    // debounceImmediate closes its window only after the leading value
+    // has been delivered, so an exception thrown downstream of it leaves
+    // the window open and every later input is dropped until the plugin
+    // restarts. Log the error and skip this result instead; the next
+    // input runs the calculator again.
+    const runCalculator = (args: unknown[]): unknown => {
+      try {
+        return calculator.apply(null, args)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        app.error(
+          `${calculation.group ? calculation.group + '.' : ''}${calculation.optionKey} calculator failed: ${msg}`
+        )
+        return undefined
+      }
+    }
+    const changes = combineStreams(selfStreams).changes!()
+    // Debounce the raw inputs, then run the calculator, so debounceDelay
+    // bounds how often the calculator itself runs, not just how often
+    // its results are published.
     const debounced = changes.debounceImmediate!(
       calculation.debounceDelay || 20
-    )
+    ).map(runCalculator)
     // Only chain .skipDuplicates when there is actually a TTL to enforce;
     // createSkipFunction returns null when no TTL is configured, and a
     // no-op skipDuplicates is wasted work on the per-emit path.
@@ -655,6 +670,10 @@ const createPlugin = function (app: ServerApp): PluginState {
 
     if (groups['nogroup']) {
       groups['nogroup'].forEach((calc) => {
+        if (isRetiredAndDisabled(calc)) {
+          schema!.description = `${schema!.description}\n\n${calc.retiredNote}`
+          return
+        }
         uiOrder.push(calc.optionKey)
         schemaProps[calc.optionKey] = {
           title: calc.title,
@@ -685,6 +704,7 @@ const createPlugin = function (app: ServerApp): PluginState {
         const group: {
           title: string
           type: string
+          description?: string
           properties: Record<string, unknown>
         } = {
           title: groupName.charAt(0).toUpperCase() + groupName.slice(1),
@@ -692,6 +712,12 @@ const createPlugin = function (app: ServerApp): PluginState {
           properties: {}
         }
         groups[groupName]!.forEach((calc) => {
+          if (isRetiredAndDisabled(calc)) {
+            group.description = group.description
+              ? `${group.description}\n\n${calc.retiredNote}`
+              : calc.retiredNote
+            return
+          }
           const order = (uiSchema as Record<string, Record<string, unknown>>)[
             groupName
           ]!['ui:order'] as string[]
@@ -720,6 +746,15 @@ const createPlugin = function (app: ServerApp): PluginState {
     // app.debug('uiSchema: ' + JSON.stringify(uiSchema, null, 2))
   }
 
+  // plugin.properties is only known once the plugin has started; before
+  // that a retired calc is treated as disabled.
+  function isRetiredAndDisabled(calc: Calculation): boolean {
+    return (
+      calc.retiredNote !== undefined &&
+      !isCalcEnabled(calc, plugin.properties ?? {})
+    )
+  }
+
   function updateOldTrafficConfig() {
     const traffic = plugin.properties!.traffic!
     if (
@@ -739,6 +774,14 @@ const createPlugin = function (app: ServerApp): PluginState {
   }
 
   return plugin
+}
+
+function isCalcEnabled(calc: Calculation, props: PluginProperties): boolean {
+  if (calc.group) {
+    const group = props[calc.group] as Record<string, unknown> | undefined
+    return !!group?.[calc.optionKey]
+  }
+  return !!props[calc.optionKey]
 }
 
 function flattenCalcs(

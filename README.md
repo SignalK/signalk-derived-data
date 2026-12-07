@@ -101,6 +101,8 @@ Planet names are `mercury`, `venus`, `mars`, `jupiter`, and `saturn`. All angles
 - **Depth below keel** from `depth.belowSurface` + `design.draft.maximum`
 - **Depth below keel** from `depth.belowTransducer` + `depth.transducerToKeel`
 - **Depth below surface** from `depth.belowKeel` + `design.draft.maximum`
+- **Depth below transducer** from `depth.belowSurface` − `depth.surfaceToTransducer`
+  (or a configured transducer offset when that path is not set)
 
 ### Wind
 
@@ -131,7 +133,11 @@ Planet names are `mercury`, `venus`, `mars`, `jupiter`, and `saturn`. All angles
 ### AIS
 
 - **CPA / TCPA** (closest-point-of-approach / time-to-CPA) for
-  nearby vessels, with configurable notification zones
+  nearby vessels, with configurable notification zones. Deprecated:
+  collision alarms are now provided by the
+  [Collision Alerts](https://www.npmjs.com/package/@signalk/collision-alerts)
+  plugin. Where CPA / TCPA is already enabled it keeps working; turn it
+  off once Collision Alerts is installed. It can no longer be enabled.
 
 ## Writing a new calculator
 

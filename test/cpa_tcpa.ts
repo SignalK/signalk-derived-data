@@ -888,3 +888,140 @@ describe('cpa_tcpa — remaining branches', () => {
     clearDelta.updates[0].values[0].value.state.should.equal('normal')
   })
 })
+
+describe('cpa_tcpa — target position age', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const calcFactory: any = require('../src/calcs/cpa_tcpa')
+
+  // Metres per degree on the sphere geolocation-utils uses. Near the
+  // equator this turns metres north/east into degrees closely enough.
+  const M_PER_DEG = (6378137 * Math.PI) / 180
+  const T0 = Date.parse('2026-11-20T12:00:00Z')
+  const WEST = (3 * Math.PI) / 2
+
+  function at(ms: number): string {
+    return new Date(ms).toISOString()
+  }
+
+  // A target crossing westward at 5 m/s, reported at `reportedMs` while
+  // `eastM` east and 1000 m north of the origin.
+  function target(eastM: number, reportedMs: number): any {
+    return {
+      other: {
+        navigation: {
+          position: {
+            value: { latitude: 1000 / M_PER_DEG, longitude: eastM / M_PER_DEG },
+            timestamp: at(reportedMs)
+          },
+          courseOverGroundTrue: { value: WEST, timestamp: at(reportedMs) },
+          speedOverGround: { value: 5, timestamp: at(reportedMs) }
+        }
+      }
+    }
+  }
+
+  function setup(
+    vessels: any,
+    selfPaths: Record<string, string | undefined>,
+    timelimit = 600
+  ): any {
+    const app = {
+      debug: () => {},
+      error: () => {},
+      selfId: 'self',
+      handleMessage: () => {},
+      getPath: (p: string) => getPath({ vessels }, p),
+      getSelfPath: (p: string) => selfPaths[p]
+    }
+    return calcFactory(
+      app,
+      makePlugin({
+        traffic: {
+          range: -1,
+          distanceToSelf: false,
+          timelimit,
+          sendNotifications: false,
+          notificationZones: []
+        }
+      })
+    )
+  }
+
+  function ownAt(ms: number): Record<string, string> {
+    return {
+      'navigation.datetime.value': at(ms),
+      'navigation.position.timestamp': at(ms)
+    }
+  }
+
+  // Own ship heading north at 5 m/s, `northM` north of the origin.
+  function closestApproach(calc: any, northM = 0): any {
+    const out = calc.calculator(
+      { latitude: northM / M_PER_DEG, longitude: 0 },
+      0,
+      5
+    )
+    const delta = out.find(
+      (x: any) => x.updates[0].values[0].path === 'navigation.closestApproach'
+    )
+    return delta.updates[0].values[0].value
+  }
+
+  it('carries an old target report on to own ship time before computing CPA', () => {
+    // Reported 40 s ago 200 m east: by now it is 0 m east. Taken as it was
+    // reported, it would give CPA 566 m in 120 s.
+    const old = closestApproach(setup(target(200, T0 - 40_000), ownAt(T0)))
+    const fresh = closestApproach(setup(target(0, T0), ownAt(T0)))
+    old.distance.should.be.closeTo(707.1, 1)
+    old.timeTo.should.be.closeTo(100, 0.5)
+    old.distance.should.be.closeTo(fresh.distance, 0.5)
+    old.timeTo.should.be.closeTo(fresh.timeTo, 0.1)
+  })
+
+  it('keeps CPA steady and counts TCPA down while the target report ages', () => {
+    const vessels = target(200, T0)
+    const selfPaths: Record<string, string> = ownAt(T0)
+    const calc = setup(vessels, selfPaths)
+    const first = closestApproach(calc, 0)
+    first.distance.should.be.closeTo(565.7, 1)
+    first.timeTo.should.be.closeTo(120, 0.5)
+    for (let s = 10; s <= 50; s += 10) {
+      Object.assign(selfPaths, ownAt(T0 + s * 1000))
+      const later = closestApproach(calc, 5 * s)
+      later.distance.should.be.closeTo(first.distance, 1)
+      later.timeTo.should.be.closeTo(first.timeTo - s, 0.5)
+    }
+  })
+
+  it('carries a target on for at most 60 s', () => {
+    // Reported 5 min ago 500 m east: carried 60 s, it is 200 m east.
+    const old = closestApproach(setup(target(500, T0 - 300_000), ownAt(T0)))
+    const carried60 = closestApproach(setup(target(200, T0), ownAt(T0)))
+    old.distance.should.be.closeTo(carried60.distance, 0.5)
+    old.timeTo.should.be.closeTo(carried60.timeTo, 0.1)
+  })
+
+  it('falls back to the plugin clock when own position has no timestamp', () => {
+    const old = closestApproach(
+      setup(target(200, T0 - 40_000), {
+        'navigation.datetime.value': at(T0)
+      })
+    )
+    old.distance.should.be.closeTo(707.1, 1)
+    old.timeTo.should.be.closeTo(100, 0.5)
+  })
+
+  it('does not move a target reported after own ship position time', () => {
+    const ahead = closestApproach(setup(target(200, T0 + 2000), ownAt(T0)))
+    ahead.distance.should.be.closeTo(565.7, 1)
+    ahead.timeTo.should.be.closeTo(120, 0.5)
+  })
+
+  it('does not move a target whose position timestamp does not parse', () => {
+    const vessels = target(200, T0)
+    vessels.other.navigation.position.timestamp = 'not a time'
+    const unknown = closestApproach(setup(vessels, ownAt(T0)))
+    unknown.distance.should.be.closeTo(565.7, 1)
+    unknown.timeTo.should.be.closeTo(120, 0.5)
+  })
+})

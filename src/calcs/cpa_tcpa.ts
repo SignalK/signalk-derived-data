@@ -25,6 +25,13 @@ const DISTANCE_TO_SELF_EPSILON = 1
 // for anchored/moored vessels while still pruning truly-disappeared ones.
 const DEFAULT_DISTANCE_TO_SELF_TIMELIMIT_SEC = 3600
 
+// An AIS report can be seconds or minutes older than own ship's position, so
+// a target is carried on at its course and speed to own ship's position time
+// before CPA/TCPA is computed. It is carried for no longer than this (s), one
+// missed Class B report, since it may have turned since. Same rule as the
+// Collision Alerts plugin.
+const MAX_DEAD_RECKONING_SEC = 60
+
 interface VesselLike {
   location: { lon: number; lat: number }
   speed: number
@@ -69,11 +76,35 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
     return s ? new Date(s).getTime() : Date.now()
   }
 
+  // The time own ship's position was observed, which the target is carried
+  // on to. Falls back to the plugin clock when the position has no usable
+  // timestamp.
+  function selfPositionTimeMs(currentMs: number): number {
+    const s = app.getSelfPath('navigation.position.timestamp') as
+      string | undefined
+    const t = s ? new Date(s).getTime() : NaN
+    return Number.isFinite(t) ? t : currentMs
+  }
+
+  // Seconds a target reported at `timestampRaw` is carried on to
+  // `referenceMs`: 0 for a report without a usable time or from after it.
+  function reportAgeSec(
+    referenceMs: number,
+    timestampRaw: string | undefined
+  ): number {
+    const t = timestampRaw ? new Date(timestampRaw).getTime() : NaN
+    if (!Number.isFinite(t)) return 0
+    const age = Math.min((referenceMs - t) / 1000, MAX_DEAD_RECKONING_SEC)
+    return age > 0 ? age : 0
+  }
+
   return {
     group: 'traffic',
     optionKey: 'CPA',
     title:
-      'Calculates closest point of approach distance and time. (based on navigation.position for vessels)',
+      'DEPRECATED (turn this off and install the Collision Alerts plugin from the App Store) Calculates closest point of approach distance and time. (based on navigation.position for vessels)',
+    retiredNote:
+      'CPA/TCPA collision alarms are now provided by the Collision Alerts plugin: install it from the App Store.',
     derivedFrom: [
       'navigation.position',
       'navigation.courseOverGroundTrue',
@@ -219,6 +250,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
       const deltas: SignalKDelta[] = []
       const currentlyActiveNotifications: Record<string, boolean> = {}
       const currentMs = currentTimeMs()
+      const selfPositionMs = selfPositionTimeMs(currentMs)
 
       // Scratch object mutated per vessel — `geoutils.cpa` treats its inputs
       // as read-only, so reusing one allocation across the loop saves a
@@ -394,6 +426,16 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
             otherVessel.location.lat = vesselPos.latitude
             otherVessel.speed = vesselSpeed // meters/second
             otherVessel.heading = geoutils.radToDeg(vesselCourse) // degrees
+
+            const carriedSec = reportAgeSec(selfPositionMs, posTimestamp)
+            if (carriedSec > 0 && vesselSpeed > 0) {
+              const now = geoutils.moveTo(otherVessel.location, {
+                distance: vesselSpeed * carriedSec,
+                heading: otherVessel.heading
+              })
+              otherVessel.location.lon = now.lon
+              otherVessel.location.lat = now.lat
+            }
 
             const obj = geoutils.cpa(selfVessel, otherVessel) as CpaResult
             tcpa = obj.time

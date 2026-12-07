@@ -2,7 +2,7 @@
 // calculator functions directly (calc.calculator.apply(null, input)) and
 // never exercises the stream pipeline. This file enables a calculation
 // through plugin.start() and pushes deltas into a mocked streambundle so
-// that the combineStreamsWith → .filter → .changes → .debounceImmediate
+// that the combineStreams → .changes → .debounceImmediate → calculator
 // chain actually runs end to end.
 //
 // Single-input calcs (depthBelowKeel, transducerToKeel, windShift, ...)
@@ -36,6 +36,7 @@ function makeApp(selfPathOverrides: Record<string, unknown> = {}): {
   }
   const app: any = {
     selfId: 'test',
+    readPluginOptions: () => ({}),
     streambundle: {
       getSelfStream: (path: string) => {
         if (!streams[path]) streams[path] = new Bacon.Bus()
@@ -139,6 +140,37 @@ describe('plugin.start() stream pipeline', function () {
         done(e as Error)
       }
     }, 150)
+  })
+
+  it('starts and emits belowTransducer from belowSurface (depthBelowTransducer)', (done) => {
+    const { app, handled } = makeApp({
+      'environment.depth.surfaceToTransducer.value': 0.5
+    })
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+
+    plugin.start({
+      traffic: { notificationZones: [] },
+      depth: { belowTransducer: true }
+    })
+
+    app.streambundle.getSelfStream('environment.depth.belowSurface').push(10)
+
+    setTimeout(() => {
+      try {
+        // 10 - 0.5 = 9.5
+        handled.length.should.be.greaterThan(0)
+        const values = handled[0].updates[0].values
+        values.should.deep.equal([
+          { path: 'environment.depth.belowTransducer', value: 9.5 }
+        ])
+        plugin.stop()
+        done()
+      } catch (e) {
+        plugin.stop()
+        done(e as Error)
+      }
+    }, 100)
   })
 
   it('honours default_ttl > 0 by using the throttling skip_function', (done) => {
@@ -488,7 +520,7 @@ describe('plugin.start() stream pipeline', function () {
 
     // tankVolume's derivedFrom is a function returning a 1-element array.
     // This exercises both the dynamic-derivedFrom branch in plugin.start
-    // and the single-input combineStreamsWith path. We use the default
+    // and the single-input combineStreams path. We use the default
     // tank instance 'fuel.0' from defaultTanks.
     plugin.start({
       traffic: { notificationZones: [] },
@@ -609,5 +641,145 @@ describe('plugin.start() stream pipeline', function () {
         done(e as Error)
       }
     }, 100)
+  })
+
+  it('runs the calculator at most once per debounceDelay, not once per input', (done) => {
+    // Expensive calculators (sun, moon, celestial) set a long
+    // debounceDelay. The delay has to bound how often the calculator
+    // runs, not only how often its output is published: otherwise a
+    // 60 s debounce still runs the calculator on every position update.
+    //
+    // windShift (debounceDelay 200) reads directionChangeAlarm via
+    // getSelfPath on every call, which lets us count calculator runs.
+    const { app } = makeApp({
+      'environment.wind.directionChangeAlarm.value': 0.5
+    })
+    let calls = 0
+    const getSelfPath = app.getSelfPath
+    app.getSelfPath = (p: string) => {
+      if (p === 'environment.wind.directionChangeAlarm.value') calls++
+      return getSelfPath(p)
+    }
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    plugin.start({
+      traffic: { notificationZones: [] },
+      wind: { windShift: true }
+    })
+
+    const stream = app.streambundle.getSelfStream(
+      'environment.wind.angleApparent'
+    )
+    for (let i = 0; i < 50; i++) stream.push(0.1 + i * 0.001)
+
+    setTimeout(() => {
+      try {
+        // debounceImmediate passes the first value of the burst and drops
+        // the rest inside the 200 ms window.
+        calls.should.equal(1)
+        // After the window has passed, the next input runs it again.
+        stream.push(0.2)
+        setTimeout(() => {
+          try {
+            calls.should.equal(2)
+            plugin.stop()
+            done()
+          } catch (e) {
+            plugin.stop()
+            done(e as Error)
+          }
+        }, 20)
+      } catch (e) {
+        plugin.stop()
+        done(e as Error)
+      }
+    }, 250)
+  })
+
+  it('keeps running a calculator after it throws', (done) => {
+    // leeway (debounceDelay 200) throws on a null attitude. The exception
+    // must not leave the debounce window open: later valid inputs still
+    // have to produce output, and the error has to be logged.
+    const { app, handled } = makeApp()
+    const errors: string[] = []
+    app.error = (msg: string) => errors.push(msg)
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    plugin.start({
+      traffic: { notificationZones: [] },
+      heading: { leeway: true }
+    })
+    const attitude = app.streambundle.getSelfStream('navigation.attitude')
+    const stw = app.streambundle.getSelfStream('navigation.speedThroughWater')
+    // signalk-server pushes deltas inside a try/catch; mirror that so a
+    // throw that escapes the plugin fails the assertions, not the push.
+    const push = (stream: any, value: unknown) => {
+      try {
+        stream.push(value)
+      } catch {
+        // counted by the assertions below
+      }
+    }
+    const leeways = () =>
+      handled
+        .flatMap((d: any) => d.updates.flatMap((u: any) => u.values ?? []))
+        .filter((v: any) => v.path === 'performance.leeway').length
+
+    push(stw, 3)
+    push(attitude, { roll: 0.1, pitch: 0, yaw: 0 })
+    setTimeout(() => {
+      push(attitude, null) // leading edge of a new window: throws
+      setTimeout(() => {
+        push(attitude, { roll: 0.2, pitch: 0, yaw: 0 })
+        setTimeout(() => {
+          try {
+            leeways().should.equal(2)
+            errors.length.should.equal(1)
+            errors[0]!.should.contain('heading.leeway')
+            plugin.stop()
+            done()
+          } catch (e) {
+            plugin.stop()
+            done(e as Error)
+          }
+        }, 20)
+      }, 250)
+    }, 250)
+  })
+})
+
+describe('retired calcs in the config schema', function () {
+  it('replaces a retired calc that is not enabled with its note', () => {
+    const { app } = makeApp()
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    plugin.start({ depth: { belowKeel: true } })
+    const traffic = plugin.schema().properties.traffic
+    traffic.description.should.include('Collision Alerts plugin')
+    traffic.properties.should.not.have.property('CPA')
+    traffic.properties.should.not.have.property('notificationZones')
+    plugin.uiSchema().traffic['ui:order'].should.not.include('CPA')
+    plugin.stop()
+  })
+
+  it('treats a retired calc as not enabled before start()', () => {
+    const { app } = makeApp()
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    const traffic = plugin.schema().properties.traffic
+    traffic.properties.should.not.have.property('CPA')
+  })
+
+  it('keeps a retired calc that is enabled, marked deprecated', () => {
+    const { app } = makeApp()
+    app.getPath = () => undefined
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    plugin.start({ traffic: { CPA: true, notificationZones: [] } })
+    const traffic = plugin.schema().properties.traffic
+    traffic.should.not.have.property('description')
+    traffic.properties.CPA.title.should.match(/^❗DEPRECATED/)
+    traffic.properties.should.have.property('notificationZones')
+    plugin.stop()
   })
 })
