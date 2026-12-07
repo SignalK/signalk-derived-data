@@ -6,6 +6,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
     optionKey: 'belowTransducer',
     title: 'Depth Below Transducer (depth.surfaceToTransducer)',
     derivedFrom: ['environment.depth.belowSurface'],
+    outputs: ['environment.depth.belowTransducer'],
     properties: {
       transducerOffset: {
         type: 'number',
