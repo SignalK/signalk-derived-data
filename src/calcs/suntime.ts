@@ -19,7 +19,11 @@ function sunTimesMeta(forecastDays: number): Record<string, PathMeta> {
         ? "Time today of this sun event (sunrise, sunset, dawn, dusk and others) at the vessel's position."
         : `Time of this sun event (sunrise, sunset, dawn, dusk and others) at the vessel's position, ${daysAfterToday(day)}.`
     for (const event of sunTimeNames) {
-      meta[`${prefix}.${event}`] = { units: 'RFC 3339 (UTC)', description }
+      meta[`${prefix}.${event}`] = {
+        units: 'RFC 3339 (UTC)',
+        description,
+        timeout: 180
+      }
     }
   }
   return meta

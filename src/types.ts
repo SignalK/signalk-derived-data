@@ -59,6 +59,7 @@ export interface SignalKDelta {
 
 // Description and units of a path, published once as `meta`.
 export interface PathMeta {
+  timeout?: number
   description?: string
   units?: string
 }
