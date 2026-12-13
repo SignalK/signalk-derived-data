@@ -8,6 +8,12 @@ chai.use(require('chai-json-equal'))
 const expect = chai.expect
 
 import { isCompassAngle, isPosition, formatCompassAngle } from '../src/utils'
+import {
+  PREFERRED_CALCULATIONS,
+  calculationKey,
+  isAutoEligible,
+  selectCalculations
+} from '../src/auto'
 import { degreesToRadians } from '@openwaters/almanac'
 
 let selfData: Record<string, unknown> = {}
@@ -514,6 +520,90 @@ describe('calculation metadata', function () {
       .filter((calc) => !calc.outputs)
       .map((calc) => calc.optionKey)
       .should.deep.equal(['CPA'])
+  })
+
+  it('names an existing calculation in every preference', () => {
+    const keys = new Set(calcs.map(calculationKey))
+    PREFERRED_CALCULATIONS.flat()
+      .filter((key) => !keys.has(key))
+      .should.deep.equal([])
+  })
+
+  it('has a preference for every path two auto calculations share', () => {
+    const producers = new Map<string, string[]>()
+    calcs.filter(isAutoEligible).forEach((calc) => {
+      calc.outputs.forEach((p: string) => {
+        producers.set(p, [...(producers.get(p) ?? []), calculationKey(calc)])
+      })
+    })
+    const ranked = (keys: string[]) =>
+      PREFERRED_CALCULATIONS.some((ranking) =>
+        keys.every((key) => ranking.includes(key))
+      )
+    ;[...producers.entries()]
+      .filter(([, keys]) => keys.length > 1 && !ranked(keys))
+      .should.deep.equal([])
+  })
+
+  // Estimates need the user's judgement; deterministic formulas do not.
+  it('keeps estimates out of auto mode', () => {
+    const eligible = (key: string) =>
+      isAutoEligible(calcs.find((calc) => calculationKey(calc) === key))
+    eligible('heading/leeway').should.equal(false)
+    eligible('heading/leewayAngle').should.equal(false)
+    eligible('course data/setDrift').should.equal(false)
+    eligible('air/Wind Chill').should.equal(true)
+    eligible('air/Heat Index').should.equal(true)
+  })
+
+  it('keeps deprecated calculations out of auto mode', () => {
+    calcs
+      .filter((calc) => calc.title.includes('DEPRECATED'))
+      .filter(isAutoEligible)
+      .should.deep.equal([])
+  })
+
+  // A boat with heading, GPS, log and a masthead wind sensor: auto mode
+  // runs Ground Wind for the true wind direction, not the through-water
+  // True Wind Direction that loads after it.
+  it('chooses the ground wind on a typical sailing boat', () => {
+    const sensors = new Set([
+      'navigation.headingTrue',
+      'navigation.speedOverGround',
+      'navigation.speedThroughWater',
+      'environment.wind.speedApparent',
+      'environment.wind.angleApparent'
+    ])
+    const status = selectCalculations(calcs, {
+      providedElsewhere: (p) => sensors.has(p),
+      hasForeignValue: (p) => sensors.has(p),
+      hasValue: (p) => sensors.has(p)
+    })
+    status.get('wind/groundWind')!.state.should.equal('active')
+    status.get('wind/angleTrueWater')!.state.should.equal('active')
+    status.get('wind/directionTrue')!.state.should.equal('fromCalculation')
+  })
+
+  // Without the offset, the transducer depth would equal the surface depth.
+  it('waits for the transducer offset before deriving its depth', () => {
+    const sensors = new Set(['environment.depth.belowSurface'])
+    const status = selectCalculations(calcs, {
+      providedElsewhere: (p) => sensors.has(p),
+      hasForeignValue: (p) => sensors.has(p),
+      hasValue: (p) => sensors.has(p)
+    })
+    status.get('depth/belowTransducer')!.should.deep.equal({
+      state: 'waiting',
+      missing: ['environment.depth.surfaceToTransducer.value']
+    })
+    sensors.add('environment.depth.surfaceToTransducer.value')
+    selectCalculations(calcs, {
+      providedElsewhere: (p) => sensors.has(p),
+      hasForeignValue: (p) => sensors.has(p),
+      hasValue: (p) => sensors.has(p)
+    })
+      .get('depth/belowTransducer')!
+      .state.should.equal('active')
   })
 
   calcs

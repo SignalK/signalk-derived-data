@@ -46,7 +46,9 @@ import {
   derivedFromOf,
   describeStatus,
   discoverInstances,
-  hasForeignSource,
+  ForeignSourceTracker,
+  foreignTimestamps,
+  isDeprecated,
   resolveMode,
   selectCalculations
 } from './auto'
@@ -229,7 +231,15 @@ const createPlugin = function (app: ServerApp): PluginState {
   let autoTimer: ReturnType<typeof setTimeout> | undefined
   let autoInterval: ReturnType<typeof setInterval> | undefined
   let autoInstances = ''
-  const autoActive = new Map<string, () => void>()
+  let foreignSources = new ForeignSourceTracker()
+  // The calculations auto mode runs, by calculationKey. The entry keeps
+  // the calculation object that was activated: a change of instances
+  // reloads `calculations`, while a running calculation carries on with
+  // the object, and the state, it started with.
+  const autoActive = new Map<
+    string,
+    { calculation: Calculation; unsubscribe: () => void }
+  >()
 
   plugin.start = function (props: PluginProperties) {
     mode = resolveMode(props)
@@ -431,6 +441,7 @@ const createPlugin = function (app: ServerApp): PluginState {
   }
 
   function startAuto() {
+    foreignSources = new ForeignSourceTracker()
     app.setPluginStatus(
       'Auto mode: waiting for sensors before choosing calculations'
     )
@@ -465,33 +476,44 @@ const createPlugin = function (app: ServerApp): PluginState {
     const instances = discoverInstances(app.getSelfPath)
     if (JSON.stringify(instances) !== autoInstances) {
       applyInstances(instances)
-      const previous = calculations!
-      calculations = flattenCalcs(load_calcs(app, plugin, 'calcs'))
       // Running calculations keep their subscriptions, so their combined
-      // streams keep the input values already seen; only those whose
-      // instance is gone are stopped.
-      const current = new Set(calculations.map(calculationKey))
-      previous
-        .filter((calc) => !current.has(calculationKey(calc)))
-        .forEach((calc) => calc.stop?.())
+      // streams keep the input values already seen. One whose instance
+      // is gone has no status below and is deactivated.
+      calculations = flattenCalcs(load_calcs(app, plugin, 'calcs'))
     }
 
+    const producing = new Set(
+      [...autoActive.values()].flatMap(
+        ({ calculation }) => calculation.outputs ?? []
+      )
+    )
+    const now = Date.now()
     autoStatus = selectCalculations(calculations!, {
-      hasForeignValue: (p) => hasForeignSource(app.getSelfPath(p), plugin.id),
+      providedElsewhere: (p) =>
+        foreignSources.provides(
+          p,
+          foreignTimestamps(app.getSelfPath(p), plugin.id),
+          producing.has(p),
+          now
+        ),
+      hasForeignValue: (p) =>
+        foreignTimestamps(app.getSelfPath(p), plugin.id).length > 0,
       hasValue: (p) => app.getSelfPath(p) != null
     })
-    for (const [key, unsubscribe] of autoActive) {
+    for (const key of autoActive.keys()) {
       if (autoStatus.get(key)?.state !== 'active') {
-        unsubscribe()
-        autoActive.delete(key)
+        deactivateAuto(key)
       }
     }
-    const defaultTtl = plugin.properties!.default_ttl ?? AUTO_DEFAULT_TTL
+    const defaultTtl = autoDefaultTtl(plugin.properties!.default_ttl)
     const started: Calculation[] = []
     for (const calc of calculations!) {
       const key = calculationKey(calc)
       if (autoStatus.get(key)?.state === 'active' && !autoActive.has(key)) {
-        autoActive.set(key, activate(calc, defaultTtl))
+        autoActive.set(key, {
+          calculation: calc,
+          unsubscribe: activate(calc, defaultTtl)
+        })
         started.push(calc)
       }
     }
@@ -503,9 +525,13 @@ const createPlugin = function (app: ServerApp): PluginState {
     )
   }
 
-  function deactivateAuto() {
-    autoActive.forEach((unsubscribe) => unsubscribe())
-    autoActive.clear()
+  // Stops a calculation auto mode runs, on the object it activated.
+  function deactivateAuto(key: string) {
+    const running = autoActive.get(key)
+    if (!running) return
+    autoActive.delete(key)
+    running.unsubscribe()
+    running.calculation.stop?.()
   }
 
   function stopCalculations() {
@@ -523,13 +549,17 @@ const createPlugin = function (app: ServerApp): PluginState {
     clearInterval(autoInterval)
     autoTimer = undefined
     autoInterval = undefined
-    deactivateAuto()
+    if (mode === 'auto') {
+      // Only the calculations auto mode activated have anything to stop.
+      ;[...autoActive.keys()].forEach(deactivateAuto)
+    } else {
+      stopCalculations()
+    }
     autoStatus = undefined
     mode = undefined
     unsubscribes.forEach((f) => f())
     unsubscribes = []
     lastTimestampByPath.clear()
-    stopCalculations()
   }
 
   plugin.id = 'derived-data'
@@ -589,7 +619,7 @@ const createPlugin = function (app: ServerApp): PluginState {
           title: 'Default TTL',
           type: 'number',
           description:
-            "The plugin won't send out duplicate calculation values for this time period (s) (0=no ttl check)",
+            "The plugin won't send out duplicate calculation values for this time period (s) (0=no ttl check; auto mode then uses 5 s)",
           default: schemaMode === 'auto' ? AUTO_DEFAULT_TTL : 0
         },
         engine_instances: {
@@ -646,9 +676,7 @@ const createPlugin = function (app: ServerApp): PluginState {
       if (!groups[groupName]) {
         groups[groupName] = []
       }
-      let title = `${calc.title.includes('DEPRECATED') ? '❗' : ''}${
-        calc.title
-      }`
+      let title = `${isDeprecated(calc) ? '❗' : ''}${calc.title}`
       title += ' ['
       title += derivedFromOf(calc)
         .map((p) => {
@@ -658,10 +686,6 @@ const createPlugin = function (app: ServerApp): PluginState {
         })
         .join(', ')
       title += ']'
-      const status = autoStatus?.get(calculationKey(calc))
-      if (status) {
-        title += ` (${describeStatus(status)})`
-      }
       groups[groupName]!.push({ ...calc, title })
     })
 
@@ -675,11 +699,7 @@ const createPlugin = function (app: ServerApp): PluginState {
           return
         }
         uiOrder.push(calc.optionKey)
-        schemaProps[calc.optionKey] = {
-          title: calc.title,
-          type: 'boolean',
-          default: false
-        }
+        schemaProps[calc.optionKey] = calcToggle(calc)
         if (calc.properties) {
           const props =
             typeof calc.properties === 'function'
@@ -722,11 +742,7 @@ const createPlugin = function (app: ServerApp): PluginState {
             groupName
           ]!['ui:order'] as string[]
           order.push(calc.optionKey)
-          group.properties[calc.optionKey] = {
-            title: calc.title,
-            type: 'boolean',
-            default: false
-          }
+          group.properties[calc.optionKey] = calcToggle(calc)
           if (calc.properties) {
             const props =
               typeof calc.properties === 'function'
@@ -744,6 +760,22 @@ const createPlugin = function (app: ServerApp): PluginState {
 
     // app.debug('schema: ' + JSON.stringify(schema, null, 2))
     // app.debug('uiSchema: ' + JSON.stringify(uiSchema, null, 2))
+  }
+
+  // The checkbox of one calculation. Its title ends with the `[paths]`
+  // list, which config panels parse; the auto mode status therefore goes
+  // into the description.
+  function calcToggle(calc: Calculation): Record<string, unknown> {
+    const toggle: Record<string, unknown> = {
+      title: calc.title,
+      type: 'boolean',
+      default: false
+    }
+    const status = autoStatus?.get(calculationKey(calc))
+    if (status) {
+      toggle['description'] = describeStatus(status)
+    }
+    return toggle
   }
 
   // plugin.properties is only known once the plugin has started; before
@@ -774,6 +806,15 @@ const createPlugin = function (app: ServerApp): PluginState {
   }
 
   return plugin
+}
+
+// The form saves default_ttl with the schema default of the mode it was
+// shown in, so after a switch from manual mode a 0 does not tell that the
+// user turned the TTL off. Auto mode then applies its own default.
+function autoDefaultTtl(defaultTtl: number | undefined): number {
+  return defaultTtl !== undefined && defaultTtl > 0
+    ? defaultTtl
+    : AUTO_DEFAULT_TTL
 }
 
 function isCalcEnabled(calc: Calculation, props: PluginProperties): boolean {

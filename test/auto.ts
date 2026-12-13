@@ -1,8 +1,14 @@
 import * as chai from 'chai'
 import {
+  FOREIGN_LIVE_MS,
+  FOREIGN_RECLAIM_MS,
+  FOREIGN_RELEASE_MS,
+  AUTO_POLL_INTERVAL_MS,
+  ForeignSourceTracker,
   describeStatus,
   discoverInstances,
-  hasForeignSource,
+  foreignTimestamps,
+  isAutoEligible,
   resolveMode,
   selectCalculations
 } from '../src/auto'
@@ -32,6 +38,7 @@ function model(foreign: string[], values: string[] = []): DataModel {
   const foreignSet = new Set(foreign)
   const valueSet = new Set([...foreign, ...values])
   return {
+    providedElsewhere: (p) => foreignSet.has(p),
     hasForeignValue: (p) => foreignSet.has(p),
     hasValue: (p) => valueSet.has(p)
   }
@@ -185,20 +192,114 @@ describe('auto mode: selectCalculations', () => {
     active(withDraft).should.deep.equal(['g/belowKeel'])
   })
 
-  it('excludes calculations marked auto: false, deprecated or without outputs', () => {
+  it('excludes calculations marked auto: false, deprecated, retired or without outputs', () => {
     const status = selectCalculations(
       [
         calc('windShift', ['x'], ['notifications.windShift'], {
           auto: false
         }),
-        calc('old', ['x'], ['y'], { title: 'DEPRECATED (use z)' }),
-        calc('noOutputs', ['x'], undefined)
+        calc('old', ['x'], ['y'], { deprecated: true }),
+        calc('retired', ['x'], ['z'], { retiredNote: 'use another plugin' }),
+        calc('noOutputs', ['x'], undefined),
+        calc('emptyOutputs', ['x'], [])
       ],
       model(['x'])
     )
     ;[...status.values()]
       .map((s) => s.state)
-      .should.deep.equal(['excluded', 'excluded', 'excluded'])
+      .should.deep.equal([
+        'excluded',
+        'excluded',
+        'excluded',
+        'excluded',
+        'excluded'
+      ])
+  })
+
+  it('reads deprecation from the flag, not from the title', () => {
+    isAutoEligible(
+      calc('a', ['x'], ['y'], { title: 'DEPRECATED (use z)' })
+    ).should.equal(true)
+    isAutoEligible(calc('a', ['x'], ['y'], { deprecated: true })).should.equal(
+      false
+    )
+  })
+})
+
+describe('auto mode: preferred calculations', () => {
+  // Real keys from PREFERRED_CALCULATIONS: Ground Wind is preferred for
+  // environment.wind.directionTrue.
+  const groundWind = calc(
+    'groundWind',
+    ['navigation.headingTrue', 'navigation.speedOverGround'],
+    [
+      'environment.wind.directionTrue',
+      'environment.wind.angleTrueGround',
+      'environment.wind.speedOverGround'
+    ],
+    { group: 'wind' }
+  )
+  const directionTrue = calc(
+    'directionTrue',
+    ['navigation.headingTrue', 'environment.wind.angleTrueWater'],
+    ['environment.wind.directionTrue'],
+    { group: 'wind' }
+  )
+  const heading = calc(
+    'heading',
+    ['navigation.headingMagnetic', 'navigation.magneticVariation'],
+    ['navigation.headingTrue']
+  )
+  const sensors = [
+    'navigation.headingMagnetic',
+    'navigation.magneticVariation',
+    'navigation.speedOverGround',
+    'environment.wind.angleTrueWater'
+  ]
+
+  it('prefers the listed calculation whatever the load order', () => {
+    // Both wait for the true heading from the chain; the fallback is
+    // listed first and would otherwise win.
+    const status = selectCalculations(
+      [directionTrue, heading, groundWind],
+      model(sensors)
+    )
+    active(status).should.have.members(['g/heading', 'wind/groundWind'])
+    status.get('wind/directionTrue')!.should.deep.equal({
+      state: 'fromCalculation',
+      paths: ['environment.wind.directionTrue']
+    })
+  })
+
+  it('runs the fallback when the preferred one lacks an input', () => {
+    const status = selectCalculations(
+      [groundWind, heading, directionTrue],
+      model(sensors.filter((p) => p !== 'navigation.speedOverGround'))
+    )
+    active(status).should.have.members(['g/heading', 'wind/directionTrue'])
+    status.get('wind/groundWind')!.state.should.equal('waiting')
+  })
+
+  // A wind instrument provides the ground wind angle but no true wind
+  // direction. Ground Wind is skipped whole, so its true wind direction
+  // does not mix with the instrument's angle, and the through-water
+  // calculation provides the direction.
+  it('skips a calculation whole when a sensor provides one output', () => {
+    const status = selectCalculations(
+      [groundWind, heading, directionTrue],
+      model([...sensors, 'environment.wind.angleTrueGround'])
+    )
+    status.get('wind/groundWind')!.should.deep.equal({
+      state: 'fromSensor',
+      paths: ['environment.wind.angleTrueGround']
+    })
+    active(status).should.have.members(['g/heading', 'wind/directionTrue'])
+  })
+
+  it('leaves calculations without a preference in load order', () => {
+    const a = calc('a', ['x'], ['shared'])
+    const b = calc('b', ['x'], ['shared'])
+    active(selectCalculations([b, a], model(['x']))).should.deep.equal(['g/b'])
   })
 })
 
@@ -251,37 +352,163 @@ describe('auto mode: discoverInstances', () => {
   })
 })
 
-describe('auto mode: hasForeignSource', () => {
-  it('reads the source of a leaf', () => {
-    hasForeignSource(
-      { value: 1, $source: 'n2k.1' },
+describe('auto mode: foreignTimestamps', () => {
+  it('reads the source and timestamp of a leaf', () => {
+    foreignTimestamps(
+      { value: 1, $source: 'n2k.1', timestamp: 'T1' },
       'derived-data'
-    ).should.equal(true)
-    hasForeignSource(
-      { value: 1, $source: 'derived-data' },
+    ).should.deep.equal(['T1'])
+    foreignTimestamps(
+      { value: 1, $source: 'derived-data', timestamp: 'T1' },
       'derived-data'
-    ).should.equal(false)
-    hasForeignSource(undefined, 'derived-data').should.equal(false)
+    ).should.deep.equal([])
+    foreignTimestamps(undefined, 'derived-data').should.deep.equal([])
+    foreignTimestamps(null, 'derived-data').should.deep.equal([])
+  })
+
+  it('counts a value without timestamp as present', () => {
+    foreignTimestamps({ value: 1, $source: 'n2k.1' }, 'own').should.deep.equal([
+      ''
+    ])
+    foreignTimestamps({ value: 1 }, 'own').should.deep.equal([''])
   })
 
   it('sees another source next to its own', () => {
-    hasForeignSource(
+    foreignTimestamps(
       {
         value: 1,
         $source: 'derived-data',
-        values: { 'derived-data': { value: 1 }, 'n2k.1': { value: 1 } }
+        timestamp: 'T2',
+        values: {
+          'derived-data': { value: 1, timestamp: 'T2' },
+          'n2k.1': { value: 1, timestamp: 'T1' }
+        }
       },
       'derived-data'
-    ).should.equal(true)
+    ).should.deep.equal(['T1'])
   })
 
-  it('looks below a branch', () => {
+  it('looks below a branch and skips meta', () => {
     const moon = {
-      phase: { value: 0.5, $source: 'derived-data' },
-      times: { rise: { value: 'x', $source: 'derived-data' } }
+      meta: { description: 'x' },
+      phase: { value: 0.5, $source: 'derived-data', timestamp: 'T1' },
+      times: { rise: { value: 'x', $source: 'derived-data', timestamp: 'T1' } }
     }
-    hasForeignSource(moon, 'derived-data').should.equal(false)
+    foreignTimestamps(moon, 'derived-data').should.deep.equal([])
     moon.times.rise.$source = 'astro-plugin'
-    hasForeignSource(moon, 'derived-data').should.equal(true)
+    foreignTimestamps(moon, 'derived-data').should.deep.equal(['T1'])
+  })
+})
+
+describe('auto mode: ForeignSourceTracker', () => {
+  const poll = AUTO_POLL_INTERVAL_MS
+  const path = 'navigation.headingTrue'
+
+  it('has the hysteresis thresholds in a sensible order', () => {
+    FOREIGN_LIVE_MS.should.be.at.least(poll)
+    FOREIGN_RECLAIM_MS.should.be.at.least(poll)
+    FOREIGN_RELEASE_MS.should.be.above(FOREIGN_LIVE_MS)
+  })
+
+  it('reports no source for a path without foreign values', () => {
+    new ForeignSourceTracker().provides(path, [], false, 0).should.equal(false)
+  })
+
+  // The compass sent headingTrue once and then only magnetic heading:
+  // the data model keeps the old value, which must not block True
+  // Heading for good.
+  it('releases a path whose source stopped updating', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], false, 0).should.equal(true)
+    tracker
+      .provides(path, ['T1'], false, FOREIGN_RELEASE_MS - 1)
+      .should.equal(true)
+    tracker
+      .provides(path, ['T1'], false, FOREIGN_RELEASE_MS)
+      .should.equal(false)
+  })
+
+  it('holds a path while its source keeps updating', () => {
+    const tracker = new ForeignSourceTracker()
+    for (let i = 0; i < 20; i++) {
+      tracker.provides(path, [`T${i}`], false, i * poll).should.equal(true)
+    }
+  })
+
+  // A source with a skewed clock, or a log the server replays, carries
+  // timestamps far from now; what counts is that they move.
+  it('judges a source by its timestamps moving, not by their age', () => {
+    const tracker = new ForeignSourceTracker()
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    tracker
+      .provides(path, ['2001-01-01T00:00:00Z'], false, now)
+      .should.equal(true)
+    tracker
+      .provides(path, ['2001-01-01T00:00:01Z'], false, now + 10 * poll)
+      .should.equal(true)
+  })
+
+  it('hands the path back to a source that resumes and keeps reporting', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], false, 0)
+    tracker
+      .provides(path, ['T1'], false, FOREIGN_RELEASE_MS)
+      .should.equal(false)
+    // The calculation now writes the path; the source comes back.
+    const back = FOREIGN_RELEASE_MS + poll
+    tracker.provides(path, ['T2'], true, back).should.equal(false)
+    tracker.provides(path, ['T3'], true, back + poll).should.equal(false)
+    tracker
+      .provides(path, ['T4'], true, back + FOREIGN_RECLAIM_MS)
+      .should.equal(true)
+  })
+
+  // The source of the stale value sends one more value, as the compass
+  // did, and falls silent again. The calculation keeps the path instead
+  // of handing it over and leaving that value standing.
+  it('does not hand the path back for a single stray value', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], true, 0).should.equal(false)
+    tracker.provides(path, ['T2'], true, 10 * poll).should.equal(false)
+    for (let t = 11 * poll; t < 30 * poll; t += poll) {
+      tracker.provides(path, ['T2'], true, t).should.equal(false)
+    }
+  })
+
+  // A source that reports in bursts with gaps longer than
+  // FOREIGN_LIVE_MS never builds a run long enough to take the path back.
+  it('does not flap with a source that reports in short bursts', () => {
+    const tracker = new ForeignSourceTracker()
+    let t = 0
+    for (let burst = 0; burst < 5; burst++) {
+      tracker.provides(path, [`B${burst}a`], true, t).should.equal(false)
+      tracker.provides(path, [`B${burst}b`], true, t + poll).should.equal(false)
+      t += poll + FOREIGN_LIVE_MS
+    }
+  })
+
+  it('keeps holding when an update falls between two polls', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], false, 0)
+    // The source updated only every other poll.
+    tracker.provides(path, ['T1'], false, poll).should.equal(true)
+    tracker.provides(path, ['T2'], false, 2 * poll).should.equal(true)
+    tracker.provides(path, ['T2'], false, 3 * poll).should.equal(true)
+  })
+
+  it('forgets a path whose foreign value is gone', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], true, 0)
+    tracker.provides(path, [], true, poll).should.equal(false)
+    // Seen again, the source starts a new run.
+    tracker.provides(path, ['T1'], true, 2 * poll).should.equal(false)
+  })
+
+  it('answers the same within one poll', () => {
+    const tracker = new ForeignSourceTracker()
+    tracker.provides(path, ['T1'], true, 0)
+    tracker.provides(path, ['T2'], true, poll)
+    tracker.provides(path, ['T3'], true, 2 * poll).should.equal(true)
+    tracker.provides(path, ['T3'], true, 2 * poll).should.equal(true)
   })
 })

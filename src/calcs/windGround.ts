@@ -75,6 +75,7 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation[] {
       group: 'wind',
       optionKey: 'groundWindDirection',
       title: 'DEPRECATED (use Ground Wind Direction)',
+      deprecated: true,
       derivedFrom: [
         'navigation.headingTrue',
         'environment.wind.angleTrueGround'

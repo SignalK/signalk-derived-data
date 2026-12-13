@@ -17,6 +17,9 @@ const factory: CalculationFactory = function (_app, plugin): Calculation {
       }
     },
     outputs: ['performance.leeway'],
+    // An estimate from heel and a correlation constant the user has to
+    // tune for the boat, so auto mode leaves it to the user.
+    auto: false,
     calculator: function (attitude: { roll: number }, stw: number) {
       const headingProps = plugin.properties?.['heading'] as
         { kFactor?: number } | undefined

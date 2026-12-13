@@ -103,6 +103,10 @@ export interface Calculation {
   requires?: string[]
   // false keeps the calculation out of auto mode.
   auto?: false
+  // Set on a calculation kept for existing users while a replacement
+  // exists; auto mode never starts it. The title should still say so,
+  // since that is what the user reads.
+  deprecated?: true
   stop?: () => void
   tests?: CalculationTest[]
   // Metadata for paths this calculation writes that the Signal K
