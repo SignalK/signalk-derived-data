@@ -16,6 +16,8 @@ const factory: CalculationFactory = function (app, _plugin): Calculation {
     defaults: ['', undefined],
     meta: {
       'environment.sun': {
+        // Allow for late updates while still expiring stale data.
+        timeout: 180,
         description:
           "Phase of the sun at the vessel's position, such as dawn, day, dusk or night."
       }

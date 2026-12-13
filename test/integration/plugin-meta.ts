@@ -135,6 +135,22 @@ describe('plugin.start() meta delta', () => {
     deltas[0].updates[0].meta[0].value.should.have.property('description')
   })
 
+  it('allows late updates for the once-a-minute sun phase and event times', () => {
+    const [delta] = startPlugin({
+      sun: { Sun: true, 'Sun Time': true, forecastDays: 1 }
+    })
+    const meta = delta.updates[0].meta
+    for (const path of [
+      'environment.sun',
+      'environment.sunlight.times.sunrise',
+      'environment.sunlight.times.1.sunrise'
+    ]) {
+      meta
+        .find((m: any) => m.path === path)
+        .value.should.have.property('timeout', 180)
+    }
+  })
+
   it('describes each forecast day of an enabled forecast', () => {
     const deltas = startPlugin({ moon: { Moon: true, forecastDays: 2 } })
     const metaPaths = deltas[0].updates[0].meta.map((m: any) => m.path)
