@@ -204,6 +204,7 @@ function createSkipFunction(
 const createPlugin = function (app: ServerApp): PluginState {
   const plugin = {} as PluginState
   let unsubscribes: Array<() => void> = []
+  const observedInputs = new Set<string>()
   let schema: Record<string, unknown> | undefined
   let uiSchema: Record<string, unknown> | undefined
   let calculations: Calculation[] | undefined
@@ -361,6 +362,22 @@ const createPlugin = function (app: ServerApp): PluginState {
       */
       stream = app.streambundle.getSelfStream(key)
       /* } */
+      // Count on each subscription so a shared input doesn't count the
+      // same sample twice. Report once per path, before applying defaults.
+      let initialNulls = 0
+      stream = stream.map((value) => {
+        if (!observedInputs.has(key)) {
+          if (value !== null) {
+            observedInputs.add(key)
+          } else if (++initialNulls === 3) {
+            observedInputs.add(key)
+            app.debug(
+              `Derived input ${key} has supplied only null values (3 samples)`
+            )
+          }
+        }
+        return value
+      })
       if (calculation.defaults && calculation.defaults[index] !== undefined) {
         stream = stream.toProperty(calculation.defaults[index])
       }
@@ -560,6 +577,7 @@ const createPlugin = function (app: ServerApp): PluginState {
     unsubscribes.forEach((f) => f())
     unsubscribes = []
     lastTimestampByPath.clear()
+    observedInputs.clear()
   }
 
   plugin.id = 'derived-data'
