@@ -6,6 +6,11 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
     optionKey: 'belowTransducer',
     title: 'Depth Below Transducer (depth.surfaceToTransducer)',
     derivedFrom: ['environment.depth.belowSurface'],
+    outputs: ['environment.depth.belowTransducer'],
+    // Without the offset it would publish the surface depth as the
+    // transducer depth. Auto mode does not read the transducerOffset
+    // setting, which defaults to 0 and cannot be told apart from unset.
+    requires: ['environment.depth.surfaceToTransducer.value'],
     properties: {
       transducerOffset: {
         type: 'number',

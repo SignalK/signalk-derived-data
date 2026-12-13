@@ -38,6 +38,21 @@ import type {
   SignalKDelta,
   SignalKValue
 } from './types'
+import {
+  AUTO_DEFAULT_TTL,
+  AUTO_POLL_INTERVAL_MS,
+  AUTO_START_DELAY_MS,
+  calculationKey,
+  derivedFromOf,
+  describeStatus,
+  discoverInstances,
+  ForeignSourceTracker,
+  foreignTimestamps,
+  isDeprecated,
+  resolveMode,
+  selectCalculations
+} from './auto'
+import type { AutoStatus, Instances, Mode } from './auto'
 
 // Combine N streams into a single Property whose values are the argument
 // arrays [v1, v2, ...vN], using only the instance-method .combine(other, fn)
@@ -210,7 +225,24 @@ const createPlugin = function (app: ServerApp): PluginState {
   const lastTimestampByPath = new Map<string, string>()
   let inputHandlerRegistered = false
 
+  // Set while the plugin runs; undefined when stopped.
+  let mode: Mode | undefined
+  let autoStatus: Map<string, AutoStatus> | undefined
+  let autoTimer: ReturnType<typeof setTimeout> | undefined
+  let autoInterval: ReturnType<typeof setInterval> | undefined
+  let autoInstances = ''
+  let foreignSources = new ForeignSourceTracker()
+  // The calculations auto mode runs, by calculationKey. The entry keeps
+  // the calculation object that was activated: a change of instances
+  // reloads `calculations`, while a running calculation carries on with
+  // the object, and the state, it started with.
+  const autoActive = new Map<
+    string,
+    { calculation: Calculation; unsubscribe: () => void }
+  >()
+
   plugin.start = function (props: PluginProperties) {
+    mode = resolveMode(props)
     plugin.properties = props
 
     if (!plugin.properties.engine_instances) {
@@ -244,6 +276,9 @@ const createPlugin = function (app: ServerApp): PluginState {
     plugin.air = plugin.properties.air_instances
       .split(',')
       .map((e: string) => e.trim())
+    if (mode === 'auto') {
+      applyInstances(discoverInstances(app.getSelfPath))
+    }
     calculations = flattenCalcs(load_calcs(app, plugin, 'calcs'))
 
     if (!inputHandlerRegistered && app.registerDeltaInputHandler) {
@@ -270,110 +305,35 @@ const createPlugin = function (app: ServerApp): PluginState {
       inputHandlerRegistered = true
     }
 
-    const metas: Array<{ path: string; value: PathMeta }> = []
+    if (mode === 'auto') {
+      startAuto()
+      return
+    }
+
+    const enabled: Calculation[] = []
 
     calculations.forEach((calculation) => {
       if (!isCalcEnabled(calculation, props)) {
         return
       }
-
-      for (const [metaPath, value] of Object.entries(calculation.meta ?? {})) {
-        metas.push({ path: metaPath, value })
-      }
-
-      let derivedFrom: string[]
-
-      if (typeof calculation.derivedFrom === 'function') {
-        derivedFrom = calculation.derivedFrom()
-      } else derivedFrom = calculation.derivedFrom
-
-      const skip_function = createSkipFunction(calculation, props.default_ttl)
-
-      const selfStreams = derivedFrom.map((key: string, index: number) => {
-        let stream: BaconStream<unknown> | BaconProperty<unknown>
-        /*
-        if ( !_.isUndefined(calculation.allContexts) && calculation.allContexts ) {
-          stream = app.streambundle.getBus(key)
-        } else {
-        */
-        stream = app.streambundle.getSelfStream(key)
-        /* } */
-        if (calculation.defaults && calculation.defaults[index] !== undefined) {
-          stream = stream.toProperty(calculation.defaults[index])
-        }
-        return stream
-      })
-
-      const calculator = calculation.calculator as (
-        ...args: unknown[]
-      ) => unknown
-      // A calculator that throws must not take the stream down with it.
-      // debounceImmediate closes its window only after the leading value
-      // has been delivered, so an exception thrown downstream of it leaves
-      // the window open and every later input is dropped until the plugin
-      // restarts. Log the error and skip this result instead; the next
-      // input runs the calculator again.
-      const runCalculator = (args: unknown[]): unknown => {
-        try {
-          return calculator.apply(null, args)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          app.error(
-            `${calculation.group ? calculation.group + '.' : ''}${calculation.optionKey} calculator failed: ${msg}`
-          )
-          return undefined
-        }
-      }
-      const changes = combineStreams(selfStreams).changes!()
-      // Debounce the raw inputs, then run the calculator, so debounceDelay
-      // bounds how often the calculator itself runs, not just how often
-      // its results are published.
-      const debounced = changes.debounceImmediate!(
-        calculation.debounceDelay || 20
-      ).map(runCalculator)
-      // Only chain .skipDuplicates when there is actually a TTL to enforce;
-      // createSkipFunction returns null when no TTL is configured, and a
-      // no-op skipDuplicates is wasted work on the per-emit path.
-      const deduped = skip_function
-        ? debounced.skipDuplicates!(skip_function)
-        : debounced
-      const unsubscribe = deduped.onValue!((values: unknown) => {
-        if (
-          typeof values !== 'undefined' &&
-          Array.isArray(values) &&
-          values.length > 0
-        ) {
-          const first = values[0] as { context?: string } | SignalKValue
-          if ((first as { context?: string }).context) {
-            // Calculator-authored deltas (cpa_tcpa) carry their own
-            // context and manage their own timestamps per emission;
-            // stamping them here would overwrite those.
-            ;(values as SignalKDelta[]).forEach((delta) => {
-              app.handleMessage(plugin.id, delta)
-            })
-          } else {
-            const update: SignalKDelta['updates'][number] = {
-              values: values as SignalKValue[]
-            }
-            const derivedTs = minTimestampFor(derivedFrom, lastTimestampByPath)
-            if (derivedTs) {
-              update.timestamp = derivedTs
-            }
-            const delta: SignalKDelta = {
-              context: 'vessels.' + app.selfId,
-              updates: [update]
-            }
-
-            // app.debug("got delta: " + JSON.stringify(delta))
-            app.handleMessage(plugin.id, delta)
-          }
-        }
-      })
-      unsubscribes.push(unsubscribe)
+      enabled.push(calculation)
+      unsubscribes.push(activate(calculation, props.default_ttl))
     })
 
-    // Only paths outside the Signal K specification carry meta here; see
-    // Calculation.meta.
+    sendMeta(enabled)
+  }
+
+  // Publishes the meta of calculations that just started, in one delta.
+  // Only paths outside the Signal K specification carry meta here; see
+  // Calculation.meta.
+  function sendMeta(started: Calculation[]) {
+    const metas: Array<{ path: string; value: PathMeta }> = started.flatMap(
+      (calculation) =>
+        Object.entries(calculation.meta ?? {}).map(([path, value]) => ({
+          path,
+          value
+        }))
+    )
     if (metas.length > 0) {
       app.handleMessage(plugin.id, {
         context: 'vessels.' + app.selfId,
@@ -382,11 +342,199 @@ const createPlugin = function (app: ServerApp): PluginState {
     }
   }
 
-  plugin.stop = function () {
-    unsubscribes.forEach((f) => f())
-    unsubscribes = []
-    lastTimestampByPath.clear()
+  // Wires one calculation's input streams to app.handleMessage and
+  // returns the function that disconnects it.
+  function activate(
+    calculation: Calculation,
+    defaultTtl: number | undefined
+  ): () => void {
+    const derivedFrom = derivedFromOf(calculation)
 
+    const skip_function = createSkipFunction(calculation, defaultTtl)
+
+    const selfStreams = derivedFrom.map((key: string, index: number) => {
+      let stream: BaconStream<unknown> | BaconProperty<unknown>
+      /*
+      if ( !_.isUndefined(calculation.allContexts) && calculation.allContexts ) {
+        stream = app.streambundle.getBus(key)
+      } else {
+      */
+      stream = app.streambundle.getSelfStream(key)
+      /* } */
+      if (calculation.defaults && calculation.defaults[index] !== undefined) {
+        stream = stream.toProperty(calculation.defaults[index])
+      }
+      return stream
+    })
+
+    const calculator = calculation.calculator as (...args: unknown[]) => unknown
+    // A calculator that throws must not take the stream down with it.
+    // debounceImmediate closes its window only after the leading value
+    // has been delivered, so an exception thrown downstream of it leaves
+    // the window open and every later input is dropped until the plugin
+    // restarts. Log the error and skip this result instead; the next
+    // input runs the calculator again.
+    const runCalculator = (args: unknown[]): unknown => {
+      try {
+        return calculator.apply(null, args)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        app.error(
+          `${calculation.group ? calculation.group + '.' : ''}${calculation.optionKey} calculator failed: ${msg}`
+        )
+        return undefined
+      }
+    }
+    const changes = combineStreams(selfStreams).changes!()
+    // Debounce the raw inputs, then run the calculator, so debounceDelay
+    // bounds how often the calculator itself runs, not just how often
+    // its results are published.
+    const debounced = changes.debounceImmediate!(
+      calculation.debounceDelay || 20
+    ).map(runCalculator)
+    // Only chain .skipDuplicates when there is actually a TTL to enforce;
+    // createSkipFunction returns null when no TTL is configured, and a
+    // no-op skipDuplicates is wasted work on the per-emit path.
+    const deduped = skip_function
+      ? debounced.skipDuplicates!(skip_function)
+      : debounced
+    const unsubscribe = deduped.onValue!((values: unknown) => {
+      if (
+        typeof values !== 'undefined' &&
+        Array.isArray(values) &&
+        values.length > 0
+      ) {
+        const first = values[0] as { context?: string } | SignalKValue
+        if ((first as { context?: string }).context) {
+          // Calculator-authored deltas (cpa_tcpa) carry their own
+          // context and manage their own timestamps per emission;
+          // stamping them here would overwrite those.
+          ;(values as SignalKDelta[]).forEach((delta) => {
+            app.handleMessage(plugin.id, delta)
+          })
+        } else {
+          const update: SignalKDelta['updates'][number] = {
+            values: values as SignalKValue[]
+          }
+          const derivedTs = minTimestampFor(derivedFrom, lastTimestampByPath)
+          if (derivedTs) {
+            update.timestamp = derivedTs
+          }
+          const delta: SignalKDelta = {
+            context: 'vessels.' + app.selfId,
+            updates: [update]
+          }
+
+          // app.debug("got delta: " + JSON.stringify(delta))
+          app.handleMessage(plugin.id, delta)
+        }
+      }
+    })
+    return unsubscribe
+  }
+
+  function applyInstances(instances: Instances) {
+    plugin.engines = instances.engines
+    plugin.batteries = instances.batteries
+    plugin.tanks = instances.tanks
+    autoInstances = JSON.stringify(instances)
+  }
+
+  function startAuto() {
+    foreignSources = new ForeignSourceTracker()
+    app.setPluginStatus(
+      'Auto mode: waiting for sensors before choosing calculations'
+    )
+    // Only the first start after boot waits for sensors; a restart from a
+    // config save finds them reporting already.
+    const delay = AUTO_START_DELAY_MS - process.uptime() * 1000
+    autoTimer = setTimeout(
+      () => {
+        autoTimer = undefined
+        updateAuto()
+        autoInterval = setInterval(updateAuto, AUTO_POLL_INTERVAL_MS)
+      },
+      Math.max(delay, 0)
+    )
+  }
+
+  // Path presence is read from the data model on a timer rather than
+  // from every delta, which keeps auto mode off the per-delta path.
+  // Runs from a timer, so an exception would reach the server's
+  // uncaughtException handler instead of this plugin's status.
+  function updateAuto() {
+    try {
+      reconcileAuto()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      app.error(`auto mode: ${msg}`)
+      app.setPluginError(`Auto mode: ${msg}`)
+    }
+  }
+
+  function reconcileAuto() {
+    const instances = discoverInstances(app.getSelfPath)
+    if (JSON.stringify(instances) !== autoInstances) {
+      applyInstances(instances)
+      // Running calculations keep their subscriptions, so their combined
+      // streams keep the input values already seen. One whose instance
+      // is gone has no status below and is deactivated.
+      calculations = flattenCalcs(load_calcs(app, plugin, 'calcs'))
+    }
+
+    const producing = new Set(
+      [...autoActive.values()].flatMap(
+        ({ calculation }) => calculation.outputs ?? []
+      )
+    )
+    const now = Date.now()
+    autoStatus = selectCalculations(calculations!, {
+      providedElsewhere: (p) =>
+        foreignSources.provides(
+          p,
+          foreignTimestamps(app.getSelfPath(p), plugin.id),
+          producing.has(p),
+          now
+        ),
+      hasForeignValue: (p) =>
+        foreignTimestamps(app.getSelfPath(p), plugin.id).length > 0,
+      hasValue: (p) => app.getSelfPath(p) != null
+    })
+    for (const key of autoActive.keys()) {
+      if (autoStatus.get(key)?.state !== 'active') {
+        deactivateAuto(key)
+      }
+    }
+    const defaultTtl = autoDefaultTtl(plugin.properties!.default_ttl)
+    const started: Calculation[] = []
+    for (const calc of calculations!) {
+      const key = calculationKey(calc)
+      if (autoStatus.get(key)?.state === 'active' && !autoActive.has(key)) {
+        autoActive.set(key, {
+          calculation: calc,
+          unsubscribe: activate(calc, defaultTtl)
+        })
+        started.push(calc)
+      }
+    }
+    sendMeta(started)
+    app.setPluginStatus(
+      `Auto mode: ${autoActive.size} calculation${
+        autoActive.size === 1 ? '' : 's'
+      } active`
+    )
+  }
+
+  // Stops a calculation auto mode runs, on the object it activated.
+  function deactivateAuto(key: string) {
+    const running = autoActive.get(key)
+    if (!running) return
+    autoActive.delete(key)
+    running.unsubscribe()
+    running.calculation.stop?.()
+  }
+
+  function stopCalculations() {
     if (calculations) {
       calculations.forEach((calc) => {
         if (calc.stop) {
@@ -394,6 +542,24 @@ const createPlugin = function (app: ServerApp): PluginState {
         }
       })
     }
+  }
+
+  plugin.stop = function () {
+    clearTimeout(autoTimer)
+    clearInterval(autoInterval)
+    autoTimer = undefined
+    autoInterval = undefined
+    if (mode === 'auto') {
+      // Only the calculations auto mode activated have anything to stop.
+      ;[...autoActive.keys()].forEach(deactivateAuto)
+    } else {
+      stopCalculations()
+    }
+    autoStatus = undefined
+    mode = undefined
+    unsubscribes.forEach((f) => f())
+    unsubscribes = []
+    lastTimestampByPath.clear()
   }
 
   plugin.id = 'derived-data'
@@ -420,35 +586,60 @@ const createPlugin = function (app: ServerApp): PluginState {
       calculations = flattenCalcs(load_calcs(app, plugin, 'calcs'))
     }
 
+    const schemaMode =
+      mode ??
+      resolveMode(
+        (app.readPluginOptions() as { configuration?: object }).configuration
+      )
+
     schema = {
       title: 'Derived Data',
       description:
         'Legend: 👍 Path is present, ❎ Path value = `null`, ❌ Path not present',
       type: 'object',
       properties: {
+        mode: {
+          title: 'Mode',
+          type: 'string',
+          oneOf: [
+            {
+              const: 'auto',
+              title: 'Auto: run every calculation whose inputs are available'
+            },
+            {
+              const: 'manual',
+              title: 'Manual: run the calculations ticked below'
+            }
+          ],
+          description:
+            'Auto mode leaves out a calculation whose result already comes from a sensor, and finds engines, batteries and tanks in the data model. The ticks below are kept for manual mode.',
+          default: schemaMode
+        },
         default_ttl: {
           title: 'Default TTL',
           type: 'number',
           description:
-            "The plugin won't send out duplicate calculation values for this time period (s) (0=no ttl check)",
-          default: 0
+            "The plugin won't send out duplicate calculation values for this time period (s) (0=no ttl check; auto mode then uses 5 s)",
+          default: schemaMode === 'auto' ? AUTO_DEFAULT_TTL : 0
         },
         engine_instances: {
           title: 'Engines',
           type: 'string',
-          description: 'Comma delimited list of available engines',
+          description:
+            'Comma delimited list of available engines (manual mode)',
           default: defaultEngines
         },
         battery_instances: {
           title: 'Batteries',
           type: 'string',
-          description: 'Comma delimited list of available batteries',
+          description:
+            'Comma delimited list of available batteries (manual mode)',
           default: defaultBatteries
         },
         tank_instances: {
           title: 'Tanks',
           type: 'string',
-          description: 'Comma delimited list of available tanks',
+          description: 'Comma delimited list of available tanks (manual mode)',
           default: defaultTanks
         },
         air_instances: {
@@ -462,6 +653,7 @@ const createPlugin = function (app: ServerApp): PluginState {
 
     uiSchema = {
       'ui:order': [
+        'mode',
         'default_ttl',
         'engine_instances',
         'battery_instances',
@@ -484,15 +676,9 @@ const createPlugin = function (app: ServerApp): PluginState {
       if (!groups[groupName]) {
         groups[groupName] = []
       }
-      let title = `${calc.title.includes('DEPRECATED') ? '❗' : ''}${
-        calc.title
-      }`
+      let title = `${isDeprecated(calc) ? '❗' : ''}${calc.title}`
       title += ' ['
-      const derivedFrom =
-        typeof calc.derivedFrom === 'function'
-          ? calc.derivedFrom()
-          : calc.derivedFrom
-      title += derivedFrom
+      title += derivedFromOf(calc)
         .map((p) => {
           const node = app.getSelfPath(p) as
             { value?: unknown } | null | undefined
@@ -513,11 +699,7 @@ const createPlugin = function (app: ServerApp): PluginState {
           return
         }
         uiOrder.push(calc.optionKey)
-        schemaProps[calc.optionKey] = {
-          title: calc.title,
-          type: 'boolean',
-          default: false
-        }
+        schemaProps[calc.optionKey] = calcToggle(calc)
         if (calc.properties) {
           const props =
             typeof calc.properties === 'function'
@@ -560,11 +742,7 @@ const createPlugin = function (app: ServerApp): PluginState {
             groupName
           ]!['ui:order'] as string[]
           order.push(calc.optionKey)
-          group.properties[calc.optionKey] = {
-            title: calc.title,
-            type: 'boolean',
-            default: false
-          }
+          group.properties[calc.optionKey] = calcToggle(calc)
           if (calc.properties) {
             const props =
               typeof calc.properties === 'function'
@@ -582,6 +760,22 @@ const createPlugin = function (app: ServerApp): PluginState {
 
     // app.debug('schema: ' + JSON.stringify(schema, null, 2))
     // app.debug('uiSchema: ' + JSON.stringify(uiSchema, null, 2))
+  }
+
+  // The checkbox of one calculation. Its title ends with the `[paths]`
+  // list, which config panels parse; the auto mode status therefore goes
+  // into the description.
+  function calcToggle(calc: Calculation): Record<string, unknown> {
+    const toggle: Record<string, unknown> = {
+      title: calc.title,
+      type: 'boolean',
+      default: false
+    }
+    const status = autoStatus?.get(calculationKey(calc))
+    if (status) {
+      toggle['description'] = describeStatus(status)
+    }
+    return toggle
   }
 
   // plugin.properties is only known once the plugin has started; before
@@ -612,6 +806,15 @@ const createPlugin = function (app: ServerApp): PluginState {
   }
 
   return plugin
+}
+
+// The form saves default_ttl with the schema default of the mode it was
+// shown in, so after a switch from manual mode a 0 does not tell that the
+// user turned the TTL off. Auto mode then applies its own default.
+function autoDefaultTtl(defaultTtl: number | undefined): number {
+  return defaultTtl !== undefined && defaultTtl > 0
+    ? defaultTtl
+    : AUTO_DEFAULT_TTL
 }
 
 function isCalcEnabled(calc: Calculation, props: PluginProperties): boolean {

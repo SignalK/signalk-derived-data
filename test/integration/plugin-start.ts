@@ -36,6 +36,7 @@ function makeApp(selfPathOverrides: Record<string, unknown> = {}): {
   }
   const app: any = {
     selfId: 'test',
+    readPluginOptions: () => ({}),
     streambundle: {
       getSelfStream: (path: string) => {
         if (!streams[path]) streams[path] = new Bacon.Bus()

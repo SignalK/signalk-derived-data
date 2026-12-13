@@ -55,6 +55,16 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation {
       }
     },
     debounceDelay: 200,
+    outputs: [
+      'environment.current.drift',
+      'environment.current.setTrue',
+      'environment.current.setMagnetic',
+      'environment.current.driftImpact'
+    ],
+    // An estimate: it reads every difference between heading and speed
+    // through water and course and speed over ground, leeway and sensor
+    // error included, as current, so auto mode leaves it to the user.
+    auto: false,
 
     /**
      * Calculates set and drift vector from motion data

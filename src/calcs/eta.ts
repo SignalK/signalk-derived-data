@@ -6,11 +6,13 @@ const factory: CalculationFactory = function (_app): Calculation {
     optionKey: 'eta_waypoint',
     title:
       'DEPRECATED (use course-provider) Estimated time of arrival at the next waypoint',
+    deprecated: true,
     derivedFrom: [
       'navigation.datetime',
       'navigation.courseRhumbline.nextPoint.distance',
       'navigation.courseRhumbline.nextPoint.velocityMadeGood'
     ],
+    outputs: ['navigation.courseGreatCircle.nextPoint.eta'],
     meta: {
       'navigation.courseGreatCircle.nextPoint.eta': {
         units: 'RFC 3339 (UTC)',

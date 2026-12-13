@@ -94,6 +94,19 @@ export interface Calculation {
   // schema by this note, so it can no longer be turned on.
   retiredNote?: string
   calculator: CalculatorFn
+  // Paths the calculator writes. An entry may also be a branch (such as
+  // `environment.moon`) that covers every path below it.
+  outputs?: string[]
+  // Vessel data the calculator reads with getSelfPath rather than from
+  // a stream, given as the exact getSelfPath argument. Without it the
+  // calculation produces no value, or a wrong one.
+  requires?: string[]
+  // false keeps the calculation out of auto mode.
+  auto?: false
+  // Set on a calculation kept for existing users while a replacement
+  // exists; auto mode never starts it. The title should still say so,
+  // since that is what the user reads.
+  deprecated?: true
   stop?: () => void
   tests?: CalculationTest[]
   // Metadata for paths this calculation writes that the Signal K

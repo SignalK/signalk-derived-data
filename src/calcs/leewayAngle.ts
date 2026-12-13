@@ -15,6 +15,10 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation {
     title: 'Leeway Angle',
     derivedFrom: ['navigation.headingTrue', 'navigation.courseOverGroundTrue'],
     debounceDelay: 200,
+    outputs: ['navigation.leewayAngle'],
+    // An estimate: the gap between heading and course over ground is
+    // leeway only in still water, so auto mode leaves it to the user.
+    auto: false,
     calculator: function (hdg: number, cog: number) {
       let leewayAngle: number | null = null
       if (Number.isFinite(hdg) && Number.isFinite(cog)) {
