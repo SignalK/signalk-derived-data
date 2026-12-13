@@ -1026,7 +1026,7 @@ describe('cpa_tcpa — target position age', () => {
   })
 })
 
-describe('cpa_tcpa — own course or speed missing (#299)', () => {
+describe('cpa_tcpa — own course or speed missing', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const calcFactory: any = require('../src/calcs/cpa_tcpa')
 
@@ -1110,8 +1110,12 @@ describe('cpa_tcpa — own course or speed missing (#299)', () => {
           'navigation.closestApproach'
         )[0].value
     )
-    results[1].should.deep.equal(results[0])
-    results[2].should.deep.equal(results[0])
+    // Each setup dead-reckons the target from its own clock, so compare with a
+    // tolerance instead of exact equality.
+    for (const r of results.slice(1)) {
+      r.distance.should.be.closeTo(results[0].distance, 0.01)
+      r.timeTo.should.be.closeTo(results[0].timeTo, 0.01)
+    }
   })
 
   it('sends distanceToSelf but no CPA when own speed is missing', () => {
@@ -1143,5 +1147,85 @@ describe('cpa_tcpa — own course or speed missing (#299)', () => {
     const out = calc.calculator(origin, null, 3)
     expect(valuesAt(out, 'navigation.closestApproach')[0].value).to.equal(null)
     alarms(out)[0].value.state.should.equal('normal')
+  })
+
+  function cpaOf(out: any[]): any {
+    return valuesAt(out, 'navigation.closestApproach')[0]?.value
+  }
+
+  // A GNSS without a course solution at anchor reports speed noise rather
+  // than a clean 0; below the threshold own ship is taken as stopped.
+  for (const speed of [0.03, 0.0999]) {
+    it(`takes own ship as stopped at ${speed} m/s with no course`, () => {
+      // Own speed taken at face value, heading north, would bring TCPA
+      // in by about 4 s.
+      const out = setup(southbound()).calculator(origin, null, speed)
+      cpaOf(out).distance.should.be.closeTo(100, 1)
+      cpaOf(out).timeTo.should.be.closeTo(222.4, 0.5)
+      alarms(out)[0].value.state.should.equal('alert')
+    })
+  }
+
+  for (const speed of [0.1, 0.5]) {
+    it(`skips CPA at ${speed} m/s with no course`, () => {
+      setup(southbound()).calculator(origin, null, speed).should.deep.equal([])
+    })
+  }
+
+  it('keeps CPA and alarm steady while speed noise alternates 0 and 0.03 m/s with no course', () => {
+    const vessels = southbound()
+    const calc = setup(vessels)
+    for (const speed of [0, 0.03, 0, 0.03]) {
+      const out = calc.calculator(origin, null, speed)
+      cpaOf(out).distance.should.be.closeTo(100, 1)
+      alarms(out)[0].value.state.should.equal('alert')
+    }
+  })
+
+  it('treats NaN own speed as unknown', () => {
+    setup(southbound()).calculator(origin, 0, NaN).should.deep.equal([])
+  })
+
+  it('treats NaN own course as unknown when moving', () => {
+    setup(southbound()).calculator(origin, NaN, 3).should.deep.equal([])
+  })
+
+  it('computes CPA for a stopped boat whose course is NaN', () => {
+    cpaOf(
+      setup(southbound()).calculator(origin, NaN, 0)
+    ).distance.should.be.closeTo(100, 1)
+  })
+
+  it('leaves a CPA it did not send alone when own motion is unknown', () => {
+    // After a plugin restart position arrives before course and speed, so
+    // the first run has no own motion; the CPA in the tree is from the
+    // previous run and must not be blanked.
+    const vessels = southbound()
+    vessels.other.navigation.closestApproach = {
+      value: { distance: 100, timeTo: 222 }
+    }
+    setup(vessels).calculator(origin, null, null).should.deep.equal([])
+  })
+
+  it('does not clear the CPA twice after stale target data cleared it', () => {
+    const vessels = southbound()
+    const calc = setup(vessels)
+    calc.calculator(origin, 0, 3)
+    vessels.other.navigation.speedOverGround.timestamp = new Date(
+      Date.now() - 60000
+    ).toISOString()
+    expect(cpaOf(calc.calculator(origin, 0, 3))).to.equal(null)
+    expect(cpaOf(calc.calculator(origin, null, 3))).to.equal(undefined)
+  })
+
+  it('forgets a sent CPA once the target leaves the vessel list', () => {
+    const vessels = southbound()
+    const calc = setup(vessels)
+    calc.calculator(origin, 0, 3)
+    const other = vessels.other
+    delete vessels.other
+    calc.calculator(origin, 0, 3)
+    vessels.other = other
+    expect(cpaOf(calc.calculator(origin, null, 3))).to.equal(undefined)
   })
 })

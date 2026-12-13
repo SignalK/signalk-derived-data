@@ -32,6 +32,15 @@ const DEFAULT_DISTANCE_TO_SELF_TIMELIMIT_SEC = 3600
 // Collision Alerts plugin.
 const MAX_DEAD_RECKONING_SEC = 60
 
+// Own speed (m/s, ~0.2 kn) below which own ship counts as stationary when its
+// course over ground is unknown. A GNSS without a course solution still
+// reports speed noise (0, 0.03, 0.05 m/s ...) while anchored; with only
+// `speed === 0` counting as stopped, CPA would flip between a value and null
+// and the alarm between alert and normal on every tick. Assuming a stationary
+// own ship ignores its real motion over TCPA: at 0.05 m/s that is about
+// +/-11 m on a 100 m CPA, at 0.5 m/s about +/-100 m, so keep this small.
+const STATIONARY_SPEED_MS = 0.1
+
 interface VesselLike {
   location: { lon: number; lat: number }
   speed: number
@@ -52,6 +61,11 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
   // to `undefined` when we emit a null delta (stale branch) so a subsequent
   // re-appearance is treated as a fresh emission.
   const lastDistanceToSelf: Record<string, number | undefined> = {}
+  // Vessels this instance has sent a non-null closestApproach for. Only those
+  // are cleared when own motion becomes unknown; a CPA already in the tree
+  // from before a restart is left alone, since at startup position usually
+  // arrives before course and speed.
+  const cpaSent = new Set<string>()
 
   // Parses a SignalK timestamp (ISO string on the node, or undefined) and
   // returns true when older than `timelimitSec`. Missing/unparseable
@@ -243,15 +257,18 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
       const selfLat = selfPosition.latitude
       const selfLon = selfPosition.longitude
       const cosSelfLat = Math.cos((selfLat * Math.PI) / 180)
-      // At speed 0 own course has no effect on CPA, so a missing course is
-      // fine. Otherwise CPA needs both; without them only distanceToSelf
-      // is sent.
+      // When own ship is (nearly) stationary its course has (almost) no
+      // effect on CPA, so a missing course is fine and own ship is taken as
+      // stopped. Otherwise CPA needs both; without them only distanceToSelf
+      // is sent. NaN counts as unknown.
+      const selfCourseKnown = Number.isFinite(selfCourse)
       const selfMotionKnown =
-        selfSpeed != null && (selfCourse != null || selfSpeed === 0)
+        Number.isFinite(selfSpeed) &&
+        (selfCourseKnown || selfSpeed! < STATIONARY_SPEED_MS)
       const selfVessel: VesselLike = {
         location: { lon: selfLon, lat: selfLat },
-        speed: selfSpeed ?? 0, // meters/second
-        heading: selfCourse != null ? geoutils.radToDeg(selfCourse) : 0 // degrees
+        speed: selfCourseKnown ? selfSpeed! : 0, // meters/second
+        heading: selfCourseKnown ? geoutils.radToDeg(selfCourse!) : 0 // degrees
       }
       const vesselList = app.getPath('vessels') as
         Record<string, unknown> | undefined
@@ -295,7 +312,6 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
               courseOverGroundTrue?: { value?: number; timestamp?: string }
               speedOverGround?: { value?: number; timestamp?: string }
               distanceToSelf?: { value?: number | null }
-              closestApproach?: { value?: unknown }
             }
           | undefined
         if (!nav) {
@@ -335,6 +351,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
               ]
             })
             delete lastDistanceToSelf[vessel]
+            cpaSent.delete(vessel)
           }
           continue
         } // old data from vessel, not calculating
@@ -401,7 +418,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
 
           if (!selfMotionKnown) {
             app.debug('own course or speed unknown, not calculating CPA')
-            if (nav.closestApproach?.value != null) {
+            if (cpaSent.delete(vessel)) {
               deltas.push({
                 context: 'vessels.' + vessel,
                 updates: [
@@ -440,6 +457,7 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
                 ]
               })
             }
+            cpaSent.delete(vessel)
             continue
           }
           const vesselCourse =
@@ -533,6 +551,12 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
           }
           app.debug(vessel + ' TCPA: ' + tcpa + ' CPA: ' + cpa)
 
+          if (cpa != null) {
+            cpaSent.add(vessel)
+          } else {
+            cpaSent.delete(vessel)
+          }
+
           deltas.push({
             context: 'vessels.' + vessel,
             updates: [
@@ -562,6 +586,11 @@ const factory: CalculationFactory = function (app, plugin): Calculation {
         for (const vessel of Object.keys(lastDistanceToSelf)) {
           if (!(vessel in vesselList)) {
             delete lastDistanceToSelf[vessel]
+          }
+        }
+        for (const vessel of cpaSent) {
+          if (!(vessel in vesselList)) {
+            cpaSent.delete(vessel)
           }
         }
       }

@@ -331,9 +331,14 @@ describe('plugin.start() stream pipeline', function () {
     }, 5100) // cpa_tcpa uses debounceDelay: 5000 ms
   }).timeout(10000)
 
-  describe('cpa_tcpa with no own course (#299)', function () {
+  describe('cpa_tcpa with no own course', function () {
     // A vessel ~1112 m north and 100 m east heading south at 5 m/s.
-    function startCpa(): { app: any; handled: any[]; plugin: any } {
+    // `closestApproach` seeds the tree as if a previous run had sent one.
+    function startCpa(closestApproach?: unknown): {
+      app: any
+      handled: any[]
+      plugin: any
+    } {
       const { app, handled } = makeApp()
       const now = new Date().toISOString()
       const vessels = {
@@ -344,7 +349,8 @@ describe('plugin.start() stream pipeline', function () {
               timestamp: now
             },
             courseOverGroundTrue: { value: Math.PI, timestamp: now },
-            speedOverGround: { value: 5, timestamp: now }
+            speedOverGround: { value: 5, timestamp: now },
+            ...(closestApproach ? { closestApproach } : {})
           }
         }
       }
@@ -408,6 +414,44 @@ describe('plugin.start() stream pipeline', function () {
         }
       }, 100)
     })
+
+    it('does not blank an existing CPA when position arrives before course and speed at startup', function (done) {
+      // A normally equipped boat after a plugin restart: the tree still
+      // holds the CPA from the previous run, and position is the first
+      // input. The first run has no own motion; the course and speed that
+      // follow fall in the debounce window, so CPA resumes with the first
+      // input after it.
+      const { app, handled, plugin } = startCpa({
+        value: { distance: 100, timeTo: 222 }
+      })
+      const position = app.streambundle.getSelfStream('navigation.position')
+      position.push({ latitude: 0, longitude: 0 })
+      app.streambundle.getSelfStream('navigation.courseOverGroundTrue').push(0)
+      app.streambundle.getSelfStream('navigation.speedOverGround').push(0)
+      const fail = (e: unknown): void => {
+        plugin.stop()
+        done(e as Error)
+      }
+      setTimeout(() => {
+        try {
+          valuesFor(handled, 'navigation.closestApproach').should.have.length(0)
+        } catch (e) {
+          return fail(e)
+        }
+        setTimeout(() => {
+          position.push({ latitude: 0, longitude: 0 })
+          try {
+            const cpa = valuesFor(handled, 'navigation.closestApproach')
+            cpa.should.have.length(1)
+            cpa[0].value.distance.should.be.closeTo(100, 1)
+            plugin.stop()
+            done()
+          } catch (e) {
+            fail(e)
+          }
+        }, 5000) // cpa_tcpa uses debounceDelay: 5000 ms
+      }, 100)
+    }).timeout(10000)
   })
 
   it('stamps the derived delta with the source timestamp (single input)', (done) => {
