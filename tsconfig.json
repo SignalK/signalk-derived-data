@@ -3,7 +3,10 @@
     "target": "ES2022",
     "module": "commonjs",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
+    "lib": ["ES2022", "DOM"],
+    // For `src/configpanel/`, which webpack bundles with babel-loader; tsc
+    // only type checks it. Other files are unaffected.
+    "jsx": "react-jsx",
 
     "strict": true,
     "noImplicitOverride": true,

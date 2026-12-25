@@ -356,6 +356,7 @@ describe('plugin auto mode', function () {
     heading.description.should.equal(
       'auto: waiting for navigation.magneticVariation'
     )
+    heading['x-autoState'].should.equal('waiting')
     // Config panels find the calculation checkboxes by the `[paths]`
     // list that ends the title.
     heading.title.should.match(/\s*\[(.+)\]$/)
