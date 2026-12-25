@@ -44,6 +44,8 @@ export interface Calc {
 export interface Group {
   name: string
   title: string
+  /** Note to the user, e.g. where a retired calculation moved to. */
+  description?: string
   calcs: Calc[]
 }
 
@@ -79,6 +81,8 @@ export interface EnumField extends BaseField {
 export interface ArrayObjectField extends BaseField {
   type: 'array-object'
   itemFields: ExtraField[]
+  /** Keys every row needs a value for. */
+  required: string[]
 }
 export interface UnknownField extends BaseField {
   type: 'unknown'
@@ -103,6 +107,7 @@ export interface SchemaProperty {
   oneOf?: Array<{ const?: string | number; title?: string }>
   properties?: Record<string, SchemaProperty>
   items?: SchemaProperty
+  required?: string[]
   'x-autoState'?: string
 }
 
@@ -191,7 +196,12 @@ export function toExtraField(key: string, prop: SchemaProperty): ExtraField {
     const itemFields = Object.entries(prop.items.properties).map(([k, v]) =>
       toExtraField(k, v)
     )
-    return { ...base, type: 'array-object', itemFields }
+    return {
+      ...base,
+      type: 'array-object',
+      itemFields,
+      required: prop.items.required ?? []
+    }
   }
   if (prop.type === 'number') return { ...base, type: 'number' }
   if (prop.type === 'string') return { ...base, type: 'string' }
@@ -282,7 +292,8 @@ export function buildCatalog(
 
     groups.push({
       name: key,
-      title: (prop.title as string) ?? key,
+      title: prop.title ?? key,
+      description: prop.description,
       calcs
     })
   }
@@ -304,16 +315,97 @@ export function effectiveMode(
   return value === 'auto' || value === 'manual' ? value : undefined
 }
 
+type Row = Record<string, unknown>
+
+function isRow(value: unknown): value is Row {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function fillDefaults(fields: ExtraField[], values: Row): Row {
+  const filled = { ...values }
+  for (const field of fields) {
+    const value = filled[field.key]
+    if (value === undefined) {
+      if (field.default !== undefined) filled[field.key] = field.default
+    } else if (field.type === 'array-object' && Array.isArray(value)) {
+      filled[field.key] = value.map((row: unknown) =>
+        isRow(row) ? fillDefaults(field.itemFields, row) : row
+      )
+    }
+  }
+  return filled
+}
+
 /**
- * The configuration to save. The effective mode is always written: the
- * plugin treats a non-empty configuration without `mode` as manual, so
- * saving any other setting would otherwise switch an auto mode user to
- * manual.
+ * The configuration to save.
+ *
+ * The effective mode is always written: the plugin treats a non-empty
+ * configuration without `mode` as manual, so saving any other setting
+ * would otherwise switch an auto mode user to manual.
+ *
+ * Unset calculation settings are written with the default the panel shows
+ * for them, because not every calculation applies the schema default
+ * itself. Globals stay unset: the plugin handles those, and the TTL
+ * default depends on the mode.
  */
 export function configForSave(
   catalog: Catalog,
   config: Record<string, unknown>
 ): Record<string, unknown> {
+  const result = { ...config }
   const mode = effectiveMode(catalog, config)
-  return mode ? { ...config, [MODE_KEY]: mode } : config
+  if (mode) result[MODE_KEY] = mode
+  for (const group of catalog.groups) {
+    const saved = config[group.name]
+    const filled = fillDefaults(
+      group.calcs.flatMap((calc) => calc.extras),
+      isRow(saved) ? saved : {}
+    )
+    if (Object.keys(filled).length > 0) result[group.name] = filled
+  }
+  return result
+}
+
+export interface IncompleteRow {
+  group: string
+  optionKey: string
+  message: string
+}
+
+/**
+ * List rows that lack a required value, e.g. a tank calibration with a
+ * level but no volume. The calculations compute with every row they get,
+ * so such a row must not be saved.
+ */
+export function incompleteRows(
+  catalog: Catalog,
+  config: Record<string, unknown>
+): IncompleteRow[] {
+  const problems: IncompleteRow[] = []
+  for (const group of catalog.groups) {
+    const values = config[group.name]
+    if (!isRow(values)) continue
+    for (const calc of group.calcs) {
+      for (const field of calc.extras) {
+        const rows = values[field.key]
+        if (field.type !== 'array-object' || !Array.isArray(rows)) continue
+        rows.forEach((row: unknown, i) => {
+          const missing = field.itemFields.filter(
+            (f) =>
+              field.required.includes(f.key) &&
+              (!isRow(row) || row[f.key] == null)
+          )
+          if (missing.length === 0) return
+          problems.push({
+            group: group.name,
+            optionKey: calc.optionKey,
+            message:
+              `${calc.title}, ${field.title}, row ${i + 1}: enter ` +
+              missing.map((f) => f.title).join(' and ')
+          })
+        })
+      }
+    }
+  }
+  return problems
 }

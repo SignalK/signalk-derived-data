@@ -234,7 +234,9 @@ Issues and pull requests welcome at
 [SignalK/signalk-derived-data](https://github.com/SignalK/signalk-derived-data).
 `npm test` runs the full mocha suite; `npm run typecheck` +
 `npm run build` guard the TypeScript surface; `npm run mutation`
-runs Stryker against the calcs.
+runs Stryker against the calcs. `npm run build:config` builds the config
+screen in `src/configpanel` into `public`; run it after `npm run build`,
+which clears that directory.
 
 ## License
 

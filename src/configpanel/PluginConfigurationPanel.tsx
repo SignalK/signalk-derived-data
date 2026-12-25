@@ -5,10 +5,22 @@
  * availability of its input paths; in auto mode it also shows what auto
  * mode did with each calculation.
  */
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useId,
+  useMemo,
+  useRef
+} from 'react'
 import type { CSSProperties } from 'react'
 
-import { buildCatalog, configForSave, effectiveMode } from './catalog'
+import {
+  buildCatalog,
+  configForSave,
+  effectiveMode,
+  incompleteRows
+} from './catalog'
 import type {
   ArrayObjectField,
   AutoState,
@@ -16,7 +28,6 @@ import type {
   Catalog,
   EnumField,
   ExtraField,
-  Group,
   PathStatus,
   PluginSchema,
   PluginUiSchema
@@ -24,8 +35,8 @@ import type {
 
 interface PluginMeta {
   id: string
-  schema: PluginSchema | (() => PluginSchema)
-  uiSchema?: PluginUiSchema | (() => PluginUiSchema)
+  schema: PluginSchema
+  uiSchema?: PluginUiSchema
 }
 
 // ---------------------------------------------------------------------------
@@ -42,7 +53,7 @@ const S: Record<string, CSSProperties> = {
   desc: { fontSize: 13, color: '#666', marginBottom: 12 },
   legend: {
     fontSize: 12,
-    color: '#888',
+    color: '#666',
     marginBottom: 14,
     display: 'flex',
     flexWrap: 'wrap',
@@ -61,18 +72,22 @@ const S: Record<string, CSSProperties> = {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    cursor: 'pointer',
-    userSelect: 'none' as CSSProperties['userSelect'],
+    width: '100%',
+    padding: 0,
+    border: 'none',
+    background: 'none',
+    textAlign: 'left',
     marginBottom: 4
   },
+  groupNote: { fontSize: 12, color: '#666', padding: '4px 0' },
   groupTitle: {
     fontSize: 14,
     fontWeight: 700,
     color: '#333',
     textTransform: 'capitalize'
   },
-  groupCount: { fontSize: 11, color: '#888', marginLeft: 8 },
-  caret: { fontSize: 12, color: '#888' },
+  groupCount: { fontSize: 11, color: '#666', marginLeft: 8 },
+  caret: { fontSize: 12, color: '#666' },
   search: {
     width: '100%',
     padding: '8px 12px',
@@ -90,7 +105,7 @@ const S: Record<string, CSSProperties> = {
   },
   fieldLabel: {
     fontSize: 11,
-    color: '#888',
+    color: '#666',
     textTransform: 'uppercase' as CSSProperties['textTransform'],
     letterSpacing: '0.04em',
     marginBottom: 3,
@@ -136,7 +151,7 @@ const S: Record<string, CSSProperties> = {
   extrasToggle: {
     background: 'none',
     border: 'none',
-    color: '#17a2b8',
+    color: '#0f6674',
     fontSize: 11,
     cursor: 'pointer',
     padding: '2px 6px',
@@ -180,7 +195,7 @@ const S: Record<string, CSSProperties> = {
   },
   arrayHeader: {
     fontSize: 11,
-    color: '#888',
+    color: '#666',
     textTransform: 'uppercase' as CSSProperties['textTransform'],
     letterSpacing: '0.04em',
     marginBottom: 4,
@@ -199,7 +214,7 @@ const S: Record<string, CSSProperties> = {
     minWidth: 100
   },
   arrayAddBtn: {
-    background: '#17a2b8',
+    background: '#117a8b',
     color: '#fff',
     border: 'none',
     borderRadius: 4,
@@ -217,9 +232,9 @@ const S: Record<string, CSSProperties> = {
     height: 34,
     padding: 0,
     background: '#fff',
-    border: '1.5px solid #ef6b6b',
+    border: '1.5px solid #c82333',
     borderRadius: 8,
-    color: '#ef6b6b',
+    color: '#c82333',
     cursor: 'pointer',
     flexShrink: 0
   },
@@ -234,7 +249,7 @@ const S: Record<string, CSSProperties> = {
     fontWeight: 600,
     cursor: 'pointer'
   },
-  btnSave: { background: '#28a745', color: '#fff' },
+  btnSave: { background: '#1e7e34', color: '#fff' },
   actions: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -247,7 +262,7 @@ const S: Record<string, CSSProperties> = {
     padding: '10px 0',
     borderTop: '1px solid #eee'
   },
-  status: { fontSize: 12, minHeight: 18 },
+  status: { fontSize: 12, minHeight: 18, flex: 1 },
   calcToggleDisabled: {
     cursor: 'not-allowed',
     opacity: 0.4
@@ -280,15 +295,20 @@ const S: Record<string, CSSProperties> = {
   }
 }
 
-const STATUS_ICON: Record<PathStatus, string> = {
+// 'unknown' stands for a path whose status could not be loaded.
+type ShownStatus = PathStatus | 'unknown'
+
+const STATUS_ICON: Record<ShownStatus, string> = {
   ok: '✅',
   null: '❓',
-  missing: '❌'
+  missing: '❌',
+  unknown: '➖'
 }
-const STATUS_LABEL: Record<PathStatus, string> = {
+const STATUS_LABEL: Record<ShownStatus, string> = {
   ok: 'has data',
   null: 'value is null',
-  missing: 'not present'
+  missing: 'not present',
+  unknown: 'status could not be loaded'
 }
 
 // Badge label and colours per auto mode state; Record makes the compiler
@@ -297,7 +317,7 @@ const AUTO_STATE_STYLE: Record<
   AutoState,
   { label: string; color: string; background: string }
 > = {
-  active: { label: 'active', color: '#fff', background: '#28a745' },
+  active: { label: 'active', color: '#fff', background: '#1e7e34' },
   waiting: { label: 'waiting', color: '#856404', background: '#fff3cd' },
   fromSensor: { label: 'sensor', color: '#0c5460', background: '#d1ecf1' },
   fromCalculation: {
@@ -306,6 +326,74 @@ const AUTO_STATE_STYLE: Record<
     background: '#e2e3e5'
   },
   excluded: { label: 'manual only', color: '#383d41', background: '#e2e3e5' }
+}
+
+// ---------------------------------------------------------------------------
+// Server access
+// ---------------------------------------------------------------------------
+
+const PLUGIN_ID = 'derived-data'
+const PATH_STATUS_INTERVAL_MS = 10000
+
+// The server writes the configuration within milliseconds; a slow boat
+// computer or link gets some seconds before the panel gives up.
+const SAVE_CHECK_INTERVAL_MS = 500
+const SAVE_CHECK_TIMEOUT_MS = 10000
+
+// Without a limit a request on a dropped link stays pending for minutes.
+const REQUEST_TIMEOUT_MS = 10000
+
+// The server restarts the plugin after it wrote the configuration, so the
+// calculations of a new instance list show up a moment later.
+const PLUGIN_RESTART_MS = 2000
+
+const delay = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms))
+
+async function fetchJson<T>(
+  url: string,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
+  return (await response.json()) as T
+}
+
+async function fetchCatalog(): Promise<Catalog> {
+  const plugins = await fetchJson<PluginMeta[]>('/skServer/plugins')
+  const plugin = plugins.find((p) => p.id === PLUGIN_ID)
+  if (!plugin) throw new Error('the server does not list the plugin')
+  return buildCatalog(plugin.schema, plugin.uiSchema ?? {})
+}
+
+async function fetchPathStatus(): Promise<Record<string, PathStatus>> {
+  return flattenVessel(await fetchJson('/signalk/v1/api/vessels/self'))
+}
+
+/**
+ * Waits until the server has the given configuration. The admin UI's
+ * `save` reports nothing back, so this is how the panel learns whether
+ * saving worked.
+ */
+async function isSaved(
+  expected: Record<string, unknown>,
+  isCancelled: () => boolean
+): Promise<boolean> {
+  const wanted = JSON.stringify(expected)
+  const deadline = Date.now() + SAVE_CHECK_TIMEOUT_MS
+  while (Date.now() < deadline && !isCancelled()) {
+    await delay(SAVE_CHECK_INTERVAL_MS)
+    try {
+      const { configuration } = await fetchJson<{ configuration?: unknown }>(
+        `/skServer/plugins/${PLUGIN_ID}/config`,
+        SAVE_CHECK_TIMEOUT_MS / 4
+      )
+      if (JSON.stringify(configuration) === wanted) return true
+    } catch {
+      // A failed check says nothing about the save; the next one may work.
+    }
+  }
+  return false
 }
 
 // ---------------------------------------------------------------------------
@@ -325,40 +413,57 @@ export default function PluginConfigurationPanel({
     () => configuration ?? {}
   )
   const [catalog, setCatalog] = useState<Catalog | null>(null)
-  const [pathStatus, setPathStatus] = useState<Record<string, PathStatus>>({})
+  const [loadError, setLoadError] = useState('')
+  // null until the vessel data was loaded once
+  const [pathStatus, setPathStatus] = useState<Record<
+    string,
+    PathStatus
+  > | null>(null)
   const [search, setSearch] = useState('')
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
   const [expandedExtras, setExpandedExtras] = useState<Set<string>>(new Set())
-  const [status, setStatus] = useState('')
+  const [status, setStatus] = useState<{
+    kind: 'saving' | 'saved' | 'error'
+    text: string
+  } | null>(null)
+  const [savedJson, setSavedJson] = useState(() => JSON.stringify(config))
+  const unmounted = useRef(false)
+  const groupsOpened = useRef(false)
 
   const mode = catalog ? effectiveMode(catalog, config) : undefined
   const autoMode = mode === 'auto'
 
-  useEffect(() => {
-    Promise.all([
-      fetch('/skServer/plugins').then((r) => r.json() as Promise<PluginMeta[]>),
-      fetch('/signalk/v1/api/vessels/self').then((r) => r.json())
-    ])
-      .then(([plugins, vessel]) => {
-        const p = plugins.find((pl) => pl.id === 'derived-data')
-        if (p) {
-          const schema = typeof p.schema === 'function' ? p.schema() : p.schema
-          const ui =
-            typeof p.uiSchema === 'function' ? p.uiSchema() : (p.uiSchema ?? {})
-          setCatalog(buildCatalog(schema, ui))
-        }
-        setPathStatus(flattenVessel(vessel))
-      })
-      .catch(() => {})
+  const dirty = useMemo(
+    () => JSON.stringify(config) !== savedJson,
+    [config, savedJson]
+  )
+
+  const loadCatalog = useCallback(() => {
+    setLoadError('')
+    fetchCatalog()
+      .then(setCatalog)
+      .catch((err: unknown) =>
+        setLoadError(err instanceof Error ? err.message : String(err))
+      )
   }, [])
 
   useEffect(() => {
-    const id = setInterval(() => {
-      fetch('/signalk/v1/api/vessels/self')
-        .then((r) => r.json())
-        .then((vessel) => setPathStatus(flattenVessel(vessel)))
+    unmounted.current = false
+    loadCatalog()
+    return () => {
+      unmounted.current = true
+    }
+  }, [loadCatalog])
+
+  useEffect(() => {
+    // On a failure the last known status stays; the next round retries.
+    const update = (): void => {
+      fetchPathStatus()
+        .then(setPathStatus)
         .catch(() => {})
-    }, 10000)
+    }
+    update()
+    const id = setInterval(update, PATH_STATUS_INTERVAL_MS)
     return () => clearInterval(id)
   }, [])
 
@@ -367,7 +472,8 @@ export default function PluginConfigurationPanel({
   // lets a user see at a glance what is currently active without scrolling
   // through 9 groups.
   useEffect(() => {
-    if (!catalog) return
+    if (!catalog || groupsOpened.current) return
+    groupsOpened.current = true
     const initiallyOpen = new Set<string>()
     for (const g of catalog.groups) {
       const groupCfg = config[g.name] as Record<string, unknown> | undefined
@@ -377,7 +483,7 @@ export default function PluginConfigurationPanel({
       if (running) initiallyOpen.add(g.name)
     }
     setExpandedGroups(initiallyOpen)
-    // intentional: run only once when the catalog first arrives
+    // intentional: later catalogs and edits must not reset what is open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalog])
 
@@ -423,15 +529,22 @@ export default function PluginConfigurationPanel({
     })
   }
 
+  // An edit outdates the message about the last save.
+  const edit = (
+    change: (c: Record<string, unknown>) => Record<string, unknown>
+  ): void => {
+    setConfig(change)
+    setStatus((s) => (s?.kind === 'saving' ? s : null))
+  }
   const setGlobal = (key: string, value: unknown): void => {
-    setConfig((c) => ({ ...c, [key]: value }))
+    edit((c) => ({ ...c, [key]: value }))
   }
   const setGroupValue = (
     groupName: string,
     key: string,
     value: unknown
   ): void => {
-    setConfig((c) => ({
+    edit((c) => ({
       ...c,
       [groupName]: { ...(c[groupName] as object | undefined), [key]: value }
     }))
@@ -441,19 +554,69 @@ export default function PluginConfigurationPanel({
     return g ? g[key] : undefined
   }
 
-  const doSave = useCallback(() => {
-    save(catalog ? configForSave(catalog, config) : config)
-    setStatus('Saved!')
-    setTimeout(() => setStatus(''), 3000)
-  }, [catalog, config, save])
+  const doSave = async (): Promise<void> => {
+    if (!catalog || status?.kind === 'saving') return
+    const toSave = configForSave(catalog, config)
+    const [problem] = incompleteRows(catalog, toSave)
+    if (problem) {
+      setSearch('')
+      setExpandedGroups((prev) => new Set(prev).add(problem.group))
+      setExpandedExtras((prev) =>
+        new Set(prev).add(problem.group + '/' + problem.optionKey)
+      )
+      setStatus({ kind: 'error', text: `Not saved. ${problem.message}` })
+      return
+    }
+
+    setStatus({ kind: 'saving', text: 'Saving…' })
+    save(toSave)
+    const saved = await isSaved(toSave, () => unmounted.current)
+    if (unmounted.current) return
+    if (!saved) {
+      setStatus({
+        kind: 'error',
+        text: 'The server did not confirm the new configuration. Check the connection and save again.'
+      })
+      return
+    }
+    setSavedJson(JSON.stringify(toSave))
+    // Keeps edits made while the save was running.
+    setConfig((c) => (c === config ? toSave : c))
+    setStatus({ kind: 'saved', text: 'Saved' })
+    await delay(PLUGIN_RESTART_MS)
+    if (!unmounted.current) loadCatalog()
+  }
+
+  const loadErrorNote = loadError && (
+    <div role="alert" style={S.desc}>
+      <div style={{ marginBottom: 8 }}>
+        The calculations could not be loaded: {loadError}
+      </div>
+      <button
+        type="button"
+        style={{ ...S.btn, ...S.btnSave }}
+        onClick={loadCatalog}
+      >
+        Retry
+      </button>
+    </div>
+  )
 
   if (!catalog) {
     return (
       <div style={S.root}>
-        <div style={S.desc}>Loading catalog…</div>
+        {loadErrorNote || <div style={S.desc}>Loading calculations…</div>}
       </div>
     )
   }
+
+  const statusOf = (path: string): ShownStatus =>
+    pathStatus ? (pathStatus[path] ?? 'missing') : 'unknown'
+  const searching = search.trim() !== ''
+  // Auto mode reports a state per calculation only once it runs.
+  const autoRunning = catalog.groups.some((g) =>
+    g.calcs.some((c) => c.autoState)
+  )
 
   return (
     <div style={S.root}>
@@ -462,8 +625,8 @@ export default function PluginConfigurationPanel({
           ? 'Auto mode runs every calculation whose inputs are available and ' +
             'whose result no sensor provides. Each calculator shows what auto ' +
             'mode did with it and the SignalK paths it consumes with live ' +
-            'availability. Status changes show after the plugin restarted and ' +
-            'this page was reloaded.'
+            'availability. The auto mode status is from when this page was ' +
+            'opened or last saved.'
           : 'Enable derived calculations and adjust their parameters. Each ' +
             'calculator shows the SignalK paths it consumes with live ' +
             "availability; a calculator that has missing inputs won't emit " +
@@ -471,7 +634,10 @@ export default function PluginConfigurationPanel({
       </div>
 
       <div style={S.legend}>
-        {(['ok', 'null', 'missing'] as const).map((s) => (
+        {(pathStatus
+          ? (['ok', 'null', 'missing'] as const)
+          : (['unknown'] as const)
+        ).map((s) => (
           <span key={s} style={S.legendItem}>
             <span style={S.statusIcon} aria-hidden="true">
               {STATUS_ICON[s]}
@@ -501,15 +667,25 @@ export default function PluginConfigurationPanel({
             />
           ))}
         </div>
+        {!autoMode && (
+          <Description text="Calculations for added engines, batteries, tanks and air areas appear below after saving." />
+        )}
       </div>
 
       <input
-        type="text"
-        placeholder="Search calculators by name, optionKey, or path…"
+        type="search"
+        aria-label="Search calculations"
+        placeholder="Search calculations by name, option key or path…"
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         style={S.search}
       />
+
+      {filteredGroups.length === 0 && (
+        <div style={S.desc} role="status">
+          No calculation matches &quot;{search.trim()}&quot;.
+        </div>
+      )}
 
       {filteredGroups.map((g) => {
         const expanded = effectiveExpanded.has(g.name)
@@ -517,24 +693,48 @@ export default function PluginConfigurationPanel({
           ? g.calcs.filter((c) => c.autoState === 'active').length
           : g.calcs.filter((c) => getGroupValue(g.name, c.optionKey) === true)
               .length
+        // A group whose calculations are all retired only has its note.
+        if (g.calcs.length === 0) {
+          return (
+            <div key={g.name} style={S.card}>
+              <div style={S.groupTitle}>{g.title}</div>
+              {g.description && <div style={S.groupNote}>{g.description}</div>}
+            </div>
+          )
+        }
         return (
           <div key={g.name} style={S.card}>
-            <div style={S.cardHeader} onClick={() => toggleGroup(g.name)}>
+            <button
+              type="button"
+              style={{
+                ...S.cardHeader,
+                cursor: searching ? 'default' : 'pointer'
+              }}
+              aria-expanded={expanded}
+              disabled={searching}
+              onClick={() => toggleGroup(g.name)}
+            >
               <span>
-                <span style={S.groupTitle}>{g.title}</span>
-                <span style={S.groupCount}>
-                  {runningCount}/{g.calcs.length}{' '}
-                  {autoMode ? 'active' : 'enabled'}
-                </span>
+                <span style={S.groupTitle}>{g.title}</span>{' '}
+                {(!autoMode || autoRunning) && (
+                  <span style={S.groupCount}>
+                    {runningCount}/{g.calcs.length}{' '}
+                    {autoMode ? 'active' : 'enabled'}
+                  </span>
+                )}
               </span>
-              <span style={S.caret}>{expanded ? '▾' : '▸'}</span>
-            </div>
+              <span style={S.caret} aria-hidden="true">
+                {expanded ? '▾' : '▸'}
+              </span>
+            </button>
+            {expanded && g.description && (
+              <div style={S.groupNote}>{g.description}</div>
+            )}
             {expanded && (
               <div>
                 {g.calcs.map((c) => (
                   <CalcRow
                     key={c.optionKey}
-                    group={g}
                     calc={c}
                     enabled={getGroupValue(g.name, c.optionKey) === true}
                     autoMode={autoMode}
@@ -545,7 +745,7 @@ export default function PluginConfigurationPanel({
                     onToggleExtras={() => toggleExtras(g.name, c.optionKey)}
                     getExtra={(key) => getGroupValue(g.name, key)}
                     setExtra={(key, v) => setGroupValue(g.name, key, v)}
-                    pathStatus={pathStatus}
+                    statusOf={statusOf}
                   />
                 ))}
               </div>
@@ -554,13 +754,36 @@ export default function PluginConfigurationPanel({
         )
       })}
 
+      {/* Reloading after a save failed; the list may be outdated. */}
+      {loadErrorNote}
+
       <div style={S.actions}>
-        <button style={{ ...S.btn, ...S.btnSave }} onClick={doSave}>
+        <button
+          type="button"
+          style={{ ...S.btn, ...S.btnSave }}
+          disabled={status?.kind === 'saving'}
+          onClick={() => void doSave()}
+        >
           Save Configuration
         </button>
-        {status && (
-          <span style={{ ...S.status, color: '#28a745' }}>{status}</span>
-        )}
+        <span
+          role="status"
+          style={{
+            ...S.status,
+            color:
+              status?.kind === 'error'
+                ? '#c82333'
+                : status?.kind === 'saved' && !dirty
+                  ? '#1e7e34'
+                  : '#666'
+          }}
+        >
+          {status?.kind === 'saving' || status?.kind === 'error'
+            ? status.text
+            : dirty
+              ? 'Unsaved changes'
+              : status?.text}
+        </span>
       </div>
     </div>
   )
@@ -571,7 +794,6 @@ export default function PluginConfigurationPanel({
 // ---------------------------------------------------------------------------
 
 interface CalcRowProps {
-  group: Group
   calc: Calc
   enabled: boolean
   /** In auto mode the ticks are kept but only apply in manual mode. */
@@ -581,7 +803,7 @@ interface CalcRowProps {
   onToggleExtras: () => void
   getExtra: (key: string) => unknown
   setExtra: (key: string, v: unknown) => void
-  pathStatus: Record<string, PathStatus>
+  statusOf: (path: string) => ShownStatus
 }
 
 function CalcRow({
@@ -593,13 +815,15 @@ function CalcRow({
   onToggleExtras,
   getExtra,
   setExtra,
-  pathStatus
+  statusOf
 }: CalcRowProps): React.ReactElement {
   const hasExtras = calc.extras.length > 0
+  const toggleId = useId()
   return (
     <div style={S.calcRow}>
       <div style={S.calcRowTop}>
         <input
+          id={toggleId}
           type="checkbox"
           checked={enabled}
           disabled={autoMode}
@@ -607,7 +831,8 @@ function CalcRow({
           onChange={(e) => onToggle(e.target.checked)}
           style={{ ...S.toggle, ...(autoMode ? S.calcToggleDisabled : {}) }}
         />
-        <span
+        <label
+          htmlFor={toggleId}
           style={{
             ...S.calcTitle,
             ...(calc.deprecated ? S.calcTitleDeprecated : {})
@@ -615,9 +840,15 @@ function CalcRow({
         >
           {calc.title}
           {calc.deprecated && <span style={S.deprecatedBadge}>deprecated</span>}
-        </span>
+        </label>
         {hasExtras && (
-          <button style={S.extrasToggle} onClick={onToggleExtras}>
+          <button
+            type="button"
+            style={S.extrasToggle}
+            aria-expanded={extrasExpanded}
+            aria-label={'Settings of ' + calc.title}
+            onClick={onToggleExtras}
+          >
             {extrasExpanded ? 'hide settings' : 'settings'}
           </button>
         )}
@@ -642,10 +873,15 @@ function CalcRow({
         <div style={S.pathBox}>
           <ul style={S.pathList}>
             {calc.paths.map((p) => {
-              const s = pathStatus[p] ?? 'missing'
+              const s = statusOf(p)
               return (
                 <li key={p} style={S.pathItem}>
-                  <span style={S.statusIcon} title={STATUS_LABEL[s]}>
+                  <span
+                    style={S.statusIcon}
+                    role="img"
+                    aria-label={STATUS_LABEL[s]}
+                    title={STATUS_LABEL[s]}
+                  >
                     {STATUS_ICON[s]}
                   </span>
                   {p}
@@ -731,25 +967,21 @@ function FieldEditor({
   value,
   onChange
 }: FieldEditorProps): React.ReactElement {
+  const id = useId()
   switch (field.type) {
     case 'number':
       return (
         <div>
-          <label style={S.fieldLabel}>{field.title}</label>
-          <input
-            type="number"
-            value={
-              typeof value === 'number'
-                ? value
-                : typeof field.default === 'number'
-                  ? field.default
-                  : ''
+          <label htmlFor={id} style={S.fieldLabel}>
+            {field.title}
+          </label>
+          <NumberInput
+            id={id}
+            value={typeof value === 'number' ? value : undefined}
+            fallback={
+              typeof field.default === 'number' ? field.default : undefined
             }
-            onChange={(e) => {
-              const v = e.target.value
-              onChange(v === '' ? undefined : Number(v))
-            }}
-            style={S.input}
+            onChange={onChange}
           />
           {field.description && <Description text={field.description} />}
         </div>
@@ -757,8 +989,11 @@ function FieldEditor({
     case 'string':
       return (
         <div>
-          <label style={S.fieldLabel}>{field.title}</label>
+          <label htmlFor={id} style={S.fieldLabel}>
+            {field.title}
+          </label>
           <input
+            id={id}
             type="text"
             value={
               typeof value === 'string'
@@ -768,6 +1003,12 @@ function FieldEditor({
                   : ''
             }
             onChange={(e) => onChange(e.target.value)}
+            onBlur={(e) => {
+              // The plugin uses its default for an empty text, so show it.
+              if (e.target.value === '' && field.default !== undefined) {
+                onChange(undefined)
+              }
+            }}
             style={S.input}
           />
           {field.description && <Description text={field.description} />}
@@ -777,20 +1018,26 @@ function FieldEditor({
       return (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <input
+            id={id}
             type="checkbox"
             checked={
               typeof value === 'boolean' ? value : Boolean(field.default)
             }
             onChange={(e) => onChange(e.target.checked)}
           />
-          <label style={{ fontSize: 13 }}>{field.title}</label>
+          <label htmlFor={id} style={{ fontSize: 13 }}>
+            {field.title}
+          </label>
         </div>
       )
     case 'enum':
       return (
         <div>
-          <label style={S.fieldLabel}>{field.title}</label>
+          <label htmlFor={id} style={S.fieldLabel}>
+            {field.title}
+          </label>
           <select
+            id={id}
             value={String(value ?? field.default ?? '')}
             onChange={(e) => {
               // Numeric enums survive the select via String() — coerce back.
@@ -819,26 +1066,85 @@ function FieldEditor({
     case 'unknown':
       return (
         <div>
-          <label style={S.fieldLabel}>{field.title} (raw)</label>
-          <textarea
-            value={JSON.stringify(value ?? field.default ?? null, null, 2)}
-            onChange={(e) => {
-              try {
-                onChange(JSON.parse(e.target.value))
-              } catch {
-                /* swallow — user is mid-typing */
-              }
-            }}
-            style={{ ...S.input, fontFamily: 'monospace', minHeight: 80 }}
+          <label htmlFor={id} style={S.fieldLabel}>
+            {field.title} (raw)
+          </label>
+          <JsonInput
+            id={id}
+            value={value ?? field.default ?? null}
+            onChange={onChange}
           />
         </div>
       )
   }
 }
 
+interface DraftInputProps<T> {
+  id: string
+  value: T
+  onChange: (v: T) => void
+}
+
+// The text being typed is kept apart from the value: an empty field means
+// "use the default", and showing that default at once would make it
+// impossible to clear the field and type another number.
+function NumberInput({
+  id,
+  value,
+  fallback,
+  onChange
+}: DraftInputProps<number | undefined> & {
+  fallback: number | undefined
+}): React.ReactElement {
+  const [draft, setDraft] = useState<string | null>(null)
+  return (
+    <input
+      id={id}
+      type="number"
+      step="any"
+      value={draft ?? value ?? fallback ?? ''}
+      onChange={(e) => {
+        const text = e.target.value
+        setDraft(text)
+        onChange(text === '' ? undefined : Number(text))
+      }}
+      onBlur={(e) => {
+        // The browser reports text like "-" as empty but keeps showing it.
+        if (e.target.validity.badInput) e.target.value = ''
+        setDraft(null)
+      }}
+      style={S.input}
+    />
+  )
+}
+
+function JsonInput({
+  id,
+  value,
+  onChange
+}: DraftInputProps<unknown>): React.ReactElement {
+  const [draft, setDraft] = useState<string | null>(null)
+  return (
+    <textarea
+      id={id}
+      value={draft ?? JSON.stringify(value, null, 2)}
+      onChange={(e) => {
+        setDraft(e.target.value)
+        try {
+          onChange(JSON.parse(e.target.value))
+        } catch {
+          // Incomplete while typing; the last valid value stays.
+        }
+      }}
+      onBlur={() => setDraft(null)}
+      style={{ ...S.input, fontFamily: 'monospace', minHeight: 80 }}
+    />
+  )
+}
+
 function Description({ text }: { text: string }): React.ReactElement {
   return (
-    <div style={{ fontSize: 11, color: '#888', marginTop: 2, lineHeight: 1.3 }}>
+    <div style={{ fontSize: 11, color: '#666', marginTop: 2, lineHeight: 1.3 }}>
       {text}
     </div>
   )
@@ -883,7 +1189,12 @@ function ArrayObjectEditor({
       <div style={S.arrayHeader}>{field.title}</div>
       {field.description && <Description text={field.description} />}
       {value.map((row, i) => (
-        <div key={i} style={S.arrayRow}>
+        <div
+          key={i}
+          role="group"
+          aria-label={`Row ${i + 1}`}
+          style={S.arrayRow}
+        >
           {field.itemFields.map((f) => (
             <div key={f.key} style={S.arrayField}>
               <FieldEditor
@@ -894,16 +1205,17 @@ function ArrayObjectEditor({
             </div>
           ))}
           <button
+            type="button"
             style={S.removeBtn}
             onClick={() => remove(i)}
             title="Remove row"
-            aria-label="Remove row"
+            aria-label={`Remove row ${i + 1}`}
           >
             <TrashIcon />
           </button>
         </div>
       ))}
-      <button style={S.arrayAddBtn} onClick={add}>
+      <button type="button" style={S.arrayAddBtn} onClick={add}>
         + Add row
       </button>
     </div>

@@ -3,6 +3,7 @@ import {
   buildCatalog,
   configForSave,
   effectiveMode,
+  incompleteRows,
   parseCalcTitle,
   toExtraField
 } from '../src/configpanel/catalog'
@@ -48,6 +49,47 @@ function autoSchema(fallback = 'auto'): PluginSchema {
             'x-autoState': 'waiting'
           },
           magneticVariationSource: { title: 'Source', type: 'string' }
+        }
+      }
+    }
+  }
+}
+
+// The tank calculation: a unit with a default and calibration rows whose
+// two numbers are both required, one of which has a default here.
+function tankSchema(): PluginSchema {
+  return {
+    type: 'object',
+    properties: {
+      default_ttl: { title: 'Default TTL', type: 'number', default: 0 },
+      tanks: {
+        type: 'object',
+        title: 'Tanks',
+        properties: {
+          'tankVolume_fuel.0': {
+            title: 'Tank Volume [tanks.fuel.0.currentLevel(👍)]',
+            type: 'boolean',
+            default: false
+          },
+          volume_unit: {
+            title: 'Input unit',
+            type: 'string',
+            enum: ['litres', 'gal', 'm3'],
+            default: 'litres'
+          },
+          'calibrations.fuel.0': {
+            title: 'Calibration entries',
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['level', 'volume'],
+              properties: {
+                level: { type: 'number', title: 'level' },
+                volume: { type: 'number', title: 'volume' },
+                active: { type: 'boolean', title: 'active', default: true }
+              }
+            }
+          }
         }
       }
     }
@@ -150,6 +192,24 @@ describe('config panel catalog', () => {
       ;(heading!.autoState === undefined).should.equal(true)
     })
 
+    it('keeps the note of a group whose calculations are all retired', () => {
+      const group = buildCatalog(
+        {
+          properties: {
+            traffic: {
+              type: 'object',
+              title: 'Traffic',
+              description: 'Moved to another plugin',
+              properties: {}
+            }
+          }
+        },
+        {}
+      ).groups[0]!
+      group.description!.should.equal('Moved to another plugin')
+      group.calcs.should.deep.equal([])
+    })
+
     it('has no mode for a plugin version without one', () => {
       const schema = autoSchema()
       delete schema.properties!.mode
@@ -206,6 +266,80 @@ describe('config panel catalog', () => {
       configForSave(buildCatalog(schema, {}), {
         default_ttl: 10
       }).should.deep.equal({ default_ttl: 10 })
+    })
+
+    // The panel shows a default as the current value, and some calculations
+    // do not apply it themselves: a tank without a unit counts in m3 while
+    // the panel shows litres.
+    it('writes the defaults the panel shows for calculation settings', () => {
+      const catalog = buildCatalog(tankSchema(), {})
+      configForSave(catalog, {
+        tanks: { 'tankVolume_fuel.0': true }
+      }).should.deep.equal({
+        tanks: { 'tankVolume_fuel.0': true, volume_unit: 'litres' }
+      })
+    })
+
+    it('fills the defaults of list rows', () => {
+      const catalog = buildCatalog(tankSchema(), {})
+      configForSave(catalog, {
+        tanks: {
+          volume_unit: 'gal',
+          'calibrations.fuel.0': [
+            { level: 0, volume: 0, active: undefined },
+            { level: 1, volume: 9, active: false }
+          ]
+        }
+      }).should.deep.equal({
+        tanks: {
+          volume_unit: 'gal',
+          'calibrations.fuel.0': [
+            { level: 0, volume: 0, active: true },
+            { level: 1, volume: 9, active: false }
+          ]
+        }
+      })
+    })
+
+    it('leaves unset globals to the plugin', () => {
+      const catalog = buildCatalog(tankSchema(), {})
+      configForSave(catalog, {}).should.not.have.property('default_ttl')
+    })
+
+    it('keeps settings the panel does not know and does not modify its input', () => {
+      const catalog = buildCatalog(tankSchema(), {})
+      const config = {
+        other: { a: 1 },
+        tanks: { legacy: 7, volume_unit: 'm3', 'calibrations.fuel.0': null }
+      }
+      const before = structuredClone(config)
+      configForSave(catalog, config).should.deep.equal(before)
+      config.should.deep.equal(before)
+    })
+  })
+
+  describe('incompleteRows', () => {
+    const rows = (entries: unknown[]) =>
+      incompleteRows(buildCatalog(tankSchema(), {}), {
+        tanks: { 'calibrations.fuel.0': entries }
+      })
+
+    it('accepts complete rows, including zeros', () => {
+      rows([{ level: 0, volume: 0 }]).should.deep.equal([])
+    })
+
+    it('names the calculation, the row and the missing value', () => {
+      rows([{ level: 0, volume: 0 }, { level: 0.5 }]).should.deep.equal([
+        {
+          group: 'tanks',
+          optionKey: 'tankVolume_fuel.0',
+          message: 'Tank Volume, Calibration entries, row 2: enter volume'
+        }
+      ])
+    })
+
+    it('has nothing to check without rows', () => {
+      incompleteRows(buildCatalog(tankSchema(), {}), {}).should.deep.equal([])
     })
   })
 })
