@@ -782,7 +782,8 @@ const createPlugin = function (app: ServerApp): PluginState {
 
   // The checkbox of one calculation. Its title ends with the `[paths]`
   // list, which config panels parse; the auto mode status therefore goes
-  // into the description.
+  // into the description, for people, and into `x-autoState`, for the
+  // config panel. JSON Schema ignores unknown `x-` keywords.
   function calcToggle(calc: Calculation): Record<string, unknown> {
     const toggle: Record<string, unknown> = {
       title: calc.title,
@@ -792,6 +793,7 @@ const createPlugin = function (app: ServerApp): PluginState {
     const status = autoStatus?.get(calculationKey(calc))
     if (status) {
       toggle['description'] = describeStatus(status)
+      toggle['x-autoState'] = status.state
     }
     return toggle
   }
