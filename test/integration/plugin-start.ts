@@ -78,6 +78,39 @@ function pushInputDelta(
 }
 
 describe('plugin.start() stream pipeline', function () {
+  it('logs only repeated null inputs once per path until restart', () => {
+    const { app } = makeApp()
+    const messages: string[] = []
+    app.debug = (message: string) => messages.push(message)
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    const path = 'environment.depth.belowSurface'
+    const stream = app.streambundle.getSelfStream(path)
+    const reports = () =>
+      messages.filter((m) => m.includes(path) && m.includes('null'))
+    plugin.start({ depth: { belowKeel: true, belowTransducer: true } })
+    stream.push(null)
+    stream.push(null)
+    reports().should.have.length(0)
+    stream.push(null)
+    reports().should.have.length(1)
+    for (let i = 0; i < 10; i++) stream.push(null)
+    reports().should.have.length(1)
+    plugin.stop()
+
+    plugin.start({ depth: { belowKeel: true } })
+    stream.push(null)
+    stream.push(0)
+    for (let i = 0; i < 10; i++) stream.push(null)
+    reports().should.have.length(1)
+    plugin.stop()
+
+    plugin.start({ depth: { belowKeel: true } })
+    for (let i = 0; i < 10; i++) stream.push(null)
+    reports().should.have.length(2)
+    plugin.stop()
+  })
+
   it('does not throw when the traffic config section is missing entirely', () => {
     const { app } = makeApp()
     // eslint-disable-next-line @typescript-eslint/no-require-imports
