@@ -98,7 +98,7 @@
     "geomagnetism": "^0.2.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.28.0",
+    "@babel/core": "^8.1.9",
     "@babel/preset-react": "^7.28.0",
     "@babel/preset-typescript": "^7.28.0",
     "@signalk/path-metadata": "^1.0.2",
