@@ -125,7 +125,7 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "webpack": "^5.106.2",
-    "webpack-cli": "^5.1.4"
+    "webpack-cli": "^8.0.0"
   },
   "repository": {
     "type": "git",
