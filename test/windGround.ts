@@ -42,6 +42,18 @@ describe('windGround (extra branches)', () => {
     out[1].value.should.be.closeTo(0.5, 1e-9)
   })
 
+  it('computes angle and speed with null direction when headingTrue is non-finite', () => {
+    const out = calcs(makeApp(), makePlugin())[0].calculator(
+      null,
+      3.0,
+      5.0,
+      0.5
+    )
+    ;(out[0].value === null).should.equal(true)
+    out[1].value.should.be.closeTo(1.0459686742419587, 1e-9)
+    out[2].value.should.be.closeTo(2.769931974487608, 1e-9)
+  })
+
   it('deprecated calc returns null path when inputs are non-finite', () => {
     const arr = calcs(makeApp(), makePlugin())
     const deprecated = arr[1]
@@ -56,5 +68,57 @@ describe('windGround (extra branches)', () => {
     const deprecated = arr[1]
     const out = deprecated.calculator(2, 1)
     out[0].value.should.be.closeTo(3, 1e-9)
+  })
+
+  describe('groundWindCog', () => {
+    const getCog = () =>
+      calcs(makeApp(), makePlugin()).find(
+        (c: any) => c.optionKey === 'groundWindCog'
+      )
+
+    it('derives ground wind from COG/SOG/AWS/AWA without headingTrue', () => {
+      const cog = getCog()
+      cog.derivedFrom.should.deep.equal([
+        'navigation.courseOverGroundTrue',
+        'navigation.speedOverGround',
+        'environment.wind.speedApparent',
+        'environment.wind.angleApparent'
+      ])
+      cog.outputs.should.deep.equal([
+        'environment.wind.directionTrue',
+        'environment.wind.angleTrueGround',
+        'environment.wind.speedOverGround'
+      ])
+      const port = cog.calculator(0.5, 3.0, 5.0, -0.5)
+      port[0].value.should.be.closeTo(
+        2 * Math.PI + (0.5 - 1.0459686742419587),
+        1e-9
+      )
+      port[1].value.should.be.closeTo(-1.0459686742419587, 1e-9)
+      port[2].value.should.be.closeTo(2.769931974487608, 1e-9)
+      const still = cog.calculator(1.2, 0, 6.0, 0.4)
+      still[0].value.should.be.closeTo(1.6, 1e-9)
+      still[1].value.should.be.closeTo(0.4, 1e-9)
+      still[2].value.should.be.closeTo(6.0, 1e-9)
+    })
+
+    it('handles non-finite COG and non-finite wind/SOG inputs', () => {
+      const cog = getCog()
+      const noCog = cog.calculator(null, 0, 5.0, 0.5)
+      ;(noCog[0].value === null).should.equal(true)
+      noCog[1].value.should.be.closeTo(0.5, 1e-9)
+      noCog[2].value.should.be.closeTo(5.0, 1e-9)
+      for (const input of [
+        [1.0, null, 5.0, 0.5],
+        [1.0, 3.0, NaN, 0.5],
+        [1.0, 3.0, 5.0, undefined]
+      ]) {
+        cog.calculator(...input).should.deep.equal([
+          { path: 'environment.wind.directionTrue', value: null },
+          { path: 'environment.wind.angleTrueGround', value: null },
+          { path: 'environment.wind.speedOverGround', value: null }
+        ])
+      }
+    })
   })
 })

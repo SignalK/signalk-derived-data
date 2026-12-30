@@ -3,6 +3,34 @@ import type { Calculation, CalculationFactory } from '../types'
 
 const selfData: Record<string, unknown> = {}
 
+function calculateGroundWind(
+  orientation: number,
+  sog: number,
+  aws: number,
+  awa: number
+) {
+  let angle: number | null = null
+  let speed: number | null = null
+  let dir: number | null = null
+
+  if (Number.isFinite(sog) && Number.isFinite(aws) && Number.isFinite(awa)) {
+    const apparentX = Math.cos(awa) * aws
+    const apparentY = Math.sin(awa) * aws
+    const gx = apparentX - sog
+    angle = aws < 1e-9 ? awa : Math.atan2(apparentY, gx)
+    speed = Math.sqrt(apparentY * apparentY + gx * gx)
+    if (Number.isFinite(orientation)) {
+      dir = formatCompassAngle(orientation + angle)
+    }
+  }
+
+  return [
+    { path: 'environment.wind.directionTrue', value: dir },
+    { path: 'environment.wind.angleTrueGround', value: angle },
+    { path: 'environment.wind.speedOverGround', value: speed }
+  ]
+}
+
 const factory: CalculationFactory = function (_app, _plugin): Calculation[] {
   return [
     {
@@ -21,44 +49,7 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation[] {
         'environment.wind.angleTrueGround',
         'environment.wind.speedOverGround'
       ],
-      calculator: function (
-        headTrue: number,
-        sog: number,
-        aws: number,
-        awa: number
-      ) {
-        let angle: number | null
-        let speed: number | null
-        let dir: number | null
-
-        if (
-          !Number.isFinite(headTrue) ||
-          !Number.isFinite(sog) ||
-          !Number.isFinite(aws) ||
-          !Number.isFinite(awa)
-        ) {
-          angle = null
-          speed = null
-          dir = null
-        } else {
-          const apparentX = Math.cos(awa) * aws
-          const apparentY = Math.sin(awa) * aws
-          const gx = apparentX - sog
-          angle = Math.atan2(apparentY, gx)
-          speed = Math.sqrt(apparentY * apparentY + gx * gx)
-          if (aws < 1e-9) {
-            angle = awa
-          }
-
-          dir = formatCompassAngle(headTrue + angle)
-        }
-
-        return [
-          { path: 'environment.wind.directionTrue', value: dir },
-          { path: 'environment.wind.angleTrueGround', value: angle },
-          { path: 'environment.wind.speedOverGround', value: speed }
-        ]
-      },
+      calculator: calculateGroundWind,
       tests: [
         {
           input: [3, 2, null, null],
@@ -103,6 +94,44 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation[] {
           input: [2, null],
           selfData,
           expected: [{ path: 'environment.wind.directionGround', value: null }]
+        }
+      ]
+    },
+    {
+      group: 'wind',
+      optionKey: 'groundWindCog',
+      title: 'Ground Wind Direction Angle and Speed (from COG) =>',
+      derivedFrom: [
+        'navigation.courseOverGroundTrue',
+        'navigation.speedOverGround',
+        'environment.wind.speedApparent',
+        'environment.wind.angleApparent'
+      ],
+      debounceDelay: 200,
+      outputs: [
+        'environment.wind.directionTrue',
+        'environment.wind.angleTrueGround',
+        'environment.wind.speedOverGround'
+      ],
+      calculator: calculateGroundWind,
+      tests: [
+        {
+          input: [1.0, 3.0, 5.0, 0.5],
+          selfData,
+          expected: [
+            {
+              path: 'environment.wind.directionTrue',
+              value: 2.0459686742419585
+            },
+            {
+              path: 'environment.wind.angleTrueGround',
+              value: 1.0459686742419587
+            },
+            {
+              path: 'environment.wind.speedOverGround',
+              value: 2.769931974487608
+            }
+          ]
         }
       ]
     }
