@@ -3,6 +3,10 @@ import type { Calculation, CalculationFactory } from '../types'
 
 const selfData: Record<string, unknown> = {}
 
+// At anchor or barely moving, the GPS course is mostly noise. Below this speed
+// over ground (m/s, about 1 kn) no wind direction is derived from it.
+const MIN_SOG_FOR_COG = 0.5
+
 function calculateGroundWind(
   orientation: number,
   sog: number,
@@ -113,7 +117,13 @@ const factory: CalculationFactory = function (_app, _plugin): Calculation[] {
         'environment.wind.angleTrueGround',
         'environment.wind.speedOverGround'
       ],
-      calculator: calculateGroundWind,
+      calculator: (cogTrue: number, sog: number, aws: number, awa: number) =>
+        calculateGroundWind(
+          sog >= MIN_SOG_FOR_COG ? cogTrue : NaN,
+          sog,
+          aws,
+          awa
+        ),
       tests: [
         {
           input: [1.0, 3.0, 5.0, 0.5],

@@ -96,10 +96,32 @@ describe('windGround (extra branches)', () => {
       )
       port[1].value.should.be.closeTo(-1.0459686742419587, 1e-9)
       port[2].value.should.be.closeTo(2.769931974487608, 1e-9)
-      const still = cog.calculator(1.2, 0, 6.0, 0.4)
-      still[0].value.should.be.closeTo(1.6, 1e-9)
-      still[1].value.should.be.closeTo(0.4, 1e-9)
-      still[2].value.should.be.closeTo(6.0, 1e-9)
+    })
+
+    it('gives no direction at anchor, where a valid COG is only noise', () => {
+      const cog = getCog()
+      const ground = calcs(makeApp(), makePlugin())[0]
+      for (const course of [0.3, 2.9, 5.5]) {
+        const atAnchor = cog.calculator(course, 0.1, 6.0, 0.4)
+        ;(atAnchor[0].value === null).should.equal(true)
+        // The angle and speed do not depend on the course, and Ground Wind
+        // from the heading keeps its direction.
+        const fromHeading = ground.calculator(course, 0.1, 6.0, 0.4)
+        atAnchor.slice(1).should.deep.equal(fromHeading.slice(1))
+        fromHeading[0].value.should.be.closeTo(
+          course + fromHeading[1].value,
+          1e-9
+        )
+      }
+    })
+
+    it('uses the COG from 0.5 m/s upwards', () => {
+      const cog = getCog()
+      ;(cog.calculator(1.0, 0.49, 6.0, 0.4)[0].value === null).should.equal(
+        true
+      )
+      const moving = cog.calculator(1.0, 0.5, 6.0, 0.4)
+      moving[0].value.should.be.closeTo(1.0 + moving[1].value, 1e-9)
     })
 
     it('handles non-finite COG and non-finite wind/SOG inputs', () => {

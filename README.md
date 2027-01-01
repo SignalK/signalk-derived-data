@@ -125,7 +125,9 @@ Planet names are `mercury`, `venus`, `mars`, `jupiter`, and `saturn`. All angles
   apparent wind angle, and apparent wind speed
 - **True wind direction** from AWA and true heading
 - **Ground wind direction / angle / speed** from true heading (or
-  true COG when no compass is present), SOG, AWA, and AWS
+  true COG when no compass is present), SOG, AWA, and AWS. From COG, the
+  direction is `null` below 0.5 m/s (about 1 kn) over ground, where the
+  GPS course is mostly noise
 - **Magnetic wind direction** (two variants: from AWA + magnetic
   heading, or from true wind direction + magnetic variation)
 - **Wind shift** (experimental)
