@@ -21,7 +21,12 @@ module.exports = {
         options: {
           presets: [
             '@babel/preset-typescript',
-            ['@babel/preset-react', { runtime: 'automatic' }]
+            // Babel 8 emits development JSX unless NODE_ENV says production,
+            // and production React has no jsxDEV, so the panel would crash.
+            [
+              '@babel/preset-react',
+              { runtime: 'automatic', development: false }
+            ]
           ]
         }
       }
