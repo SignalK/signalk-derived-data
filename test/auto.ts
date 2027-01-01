@@ -301,6 +301,50 @@ describe('auto mode: preferred calculations', () => {
     const b = calc('b', ['x'], ['shared'])
     active(selectCalculations([b, a], model(['x']))).should.deep.equal(['g/b'])
   })
+
+  it('falls back to groundWindCog only when heading-based alternatives cannot run', () => {
+    const groundWindCog = calc(
+      'groundWindCog',
+      ['navigation.courseOverGroundTrue', 'navigation.speedOverGround'],
+      groundWind.outputs!,
+      { group: 'wind' }
+    )
+    const allSensors = [...sensors, 'navigation.courseOverGroundTrue']
+
+    // With heading derived via a chain, groundWind wins even when
+    // groundWindCog is loaded first with direct sensor inputs.
+    const withCompass = selectCalculations(
+      [groundWindCog, directionTrue, heading, groundWind],
+      model(allSensors)
+    )
+    active(withCompass).should.have.members(['g/heading', 'wind/groundWind'])
+    withCompass.get('wind/groundWindCog')!.state.should.equal('fromCalculation')
+
+    // Without a compass, groundWindCog runs.
+    const noCompass = selectCalculations(
+      [groundWind, heading, directionTrue, groundWindCog],
+      model([
+        'navigation.courseOverGroundTrue',
+        'navigation.speedOverGround',
+        'environment.wind.angleTrueWater'
+      ])
+    )
+    active(noCompass).should.deep.equal(['wind/groundWindCog'])
+    noCompass.get('wind/groundWind')!.state.should.equal('waiting')
+    noCompass.get('wind/directionTrue')!.state.should.equal('waiting')
+
+    // When the 1st preference cannot run, the 2nd beats the 3rd regardless of load order.
+    const missingGround = { ...groundWind, derivedFrom: ['missing.input'] }
+    const middleWins = selectCalculations(
+      [groundWindCog, directionTrue, heading, missingGround],
+      model(allSensors)
+    )
+    active(middleWins).should.have.members(['g/heading', 'wind/directionTrue'])
+    middleWins.get('wind/groundWindCog')!.should.deep.equal({
+      state: 'fromCalculation',
+      paths: ['environment.wind.directionTrue']
+    })
+  })
 })
 
 describe('auto mode: describeStatus', () => {

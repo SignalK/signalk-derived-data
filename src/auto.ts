@@ -58,8 +58,9 @@ export const PREFERRED_CALCULATIONS: ReadonlyArray<readonly string[]> = [
   // The true wind direction is the direction the wind comes from over
   // ground, which Ground Wind computes together with angleTrueGround and
   // speedOverGround. The through-water True Wind Direction serves boats
-  // without speed over ground.
-  ['wind/groundWind', 'wind/directionTrue'],
+  // without speed over ground, and Ground Wind from COG approximates the
+  // ground wind vector on boats without a compass (no headingTrue).
+  ['wind/groundWind', 'wind/directionTrue', 'wind/groundWindCog'],
   // (B) converts the true wind direction to magnetic. (A) adds the
   // apparent wind angle to the magnetic heading, the apparent wind
   // direction, and only fills in when there is no true wind direction.
@@ -263,11 +264,13 @@ export function selectCalculations(
   const isActive = (key: string) => status.get(key)?.state === 'active'
 
   // One pass chooses every calculation that can run and has no preferred
-  // alternative left open. Only when such a pass chooses nothing does one
-  // fallback run, then strict passes resume.
+  // alternative left open. Only when such a pass chooses nothing does the
+  // highest-ranked runnable fallback run, then strict passes resume.
   let allowFallback = false
+  let deferred = new Set<string>()
   for (;;) {
     let chosen = false
+    if (!allowFallback) deferred = new Set<string>()
     for (const calc of candidates) {
       const key = calculationKey(calc)
       if (isActive(key)) continue
@@ -295,10 +298,17 @@ export function selectCalculations(
         status.set(key, { state: 'fromCalculation', paths: fromCalculation })
         continue
       }
-      const preferredOpen = (preferred.get(key) ?? []).some(
+      const higher = preferred.get(key) ?? []
+      const preferredOpen = higher.some(
         (other) => candidateKeys.has(other) && !isActive(other)
       )
-      if (preferredOpen && !allowFallback) continue
+      if (preferredOpen) {
+        if (!allowFallback) {
+          deferred.add(key)
+          continue
+        }
+        if (higher.some((other) => deferred.has(other))) continue
+      }
 
       status.set(key, { state: 'active' })
       outputs.forEach((p) => produced.add(p))

@@ -486,4 +486,65 @@ describe('plugin auto mode', function () {
       require.cache[modulePath]!.exports = original
     }
   })
+
+  it('uses groundWindCog without a compass and hands over to groundWind once headingTrue appears', async () => {
+    const self: Record<string, any> = {
+      navigation: {
+        courseOverGroundTrue: node(1.0),
+        speedOverGround: node(3.0)
+      },
+      environment: {
+        wind: { speedApparent: node(5.0), angleApparent: node(0.5) }
+      }
+    }
+    const { app, streams, handled } = makeApp(self)
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const plugin = require('../../src')(app)
+    plugin.start({})
+    startTimers[0]!.fn()
+
+    toggle(plugin, 'wind', 'groundWindCog').description.should.equal(
+      'auto: active'
+    )
+    toggle(plugin, 'wind', 'groundWind').description.should.equal(
+      'auto: waiting for navigation.headingTrue'
+    )
+
+    streams['navigation.courseOverGroundTrue'].push(1.0)
+    streams['navigation.speedOverGround'].push(3.0)
+    streams['environment.wind.speedApparent'].push(5.0)
+    streams['environment.wind.angleApparent'].push(0.5)
+    await wait(300)
+    ;(
+      emitted(handled, 'environment.wind.directionTrue')[0] as number
+    ).should.be.closeTo(2.0459686742419585, 1e-9)
+    ;(
+      emitted(handled, 'environment.wind.angleTrueGround')[0] as number
+    ).should.be.closeTo(1.0459686742419587, 1e-9)
+    ;(
+      emitted(handled, 'environment.wind.speedOverGround')[0] as number
+    ).should.be.closeTo(2.769931974487608, 1e-9)
+
+    self['navigation'].headingTrue = node(2.0)
+    pollTimers[0]!.fn()
+    toggle(plugin, 'wind', 'groundWind').description.should.equal(
+      'auto: active'
+    )
+    toggle(plugin, 'wind', 'groundWindCog').description.should.contain(
+      'already comes from another calculation'
+    )
+
+    streams['navigation.headingTrue'].push(2.0)
+    streams['navigation.speedOverGround'].push(3.0)
+    streams['environment.wind.speedApparent'].push(5.0)
+    streams['environment.wind.angleApparent'].push(0.5)
+    await wait(300)
+    const dirs = emitted(handled, 'environment.wind.directionTrue')
+    ;(dirs[dirs.length - 1] as number).should.be.closeTo(
+      3.0459686742419585,
+      1e-9
+    )
+
+    plugin.stop()
+  })
 })

@@ -45,9 +45,10 @@ sensors start reporting.
   freeze the path again.
 - Where two calculations produce the same path, a fixed preference
   decides which one runs, the other being the fallback: Ground Wind
-  over the through-water True Wind Direction, Magnetic Wind Direction
-  (B) over (A), VMG (B, through water) over (A, over ground), and depth
-  below keel from the draft over the one from the transducer offset.
+  over the through-water True Wind Direction over Ground Wind from COG,
+  Magnetic Wind Direction (B) over (A), VMG (B, through water) over (A,
+  over ground), and depth below keel from the draft over the one from
+  the transducer offset.
 - Engines, batteries and tanks are found in the data model.
 - Wind Shift, the calibrated tank volume, celestial positions, the
   estimates (Leeway, Leeway Angle, Set and Drift) and deprecated
@@ -123,7 +124,10 @@ Planet names are `mercury`, `venus`, `mars`, `jupiter`, and `saturn`. All angles
 - **True wind angle / direction / speed** from speed-through-water,
   apparent wind angle, and apparent wind speed
 - **True wind direction** from AWA and true heading
-- **Ground wind angle / speed** from SOG, AWA, and AWS
+- **Ground wind direction / angle / speed** from true heading (or
+  true COG when no compass is present), SOG, AWA, and AWS. From COG, the
+  direction is `null` below 0.5 m/s (about 1 kn) over ground, where the
+  GPS course is mostly noise
 - **Magnetic wind direction** (two variants: from AWA + magnetic
   heading, or from true wind direction + magnetic variation)
 - **Wind shift** (experimental)

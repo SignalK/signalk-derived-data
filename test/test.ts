@@ -569,6 +569,7 @@ describe('calculation metadata', function () {
   it('chooses the ground wind on a typical sailing boat', () => {
     const sensors = new Set([
       'navigation.headingTrue',
+      'navigation.courseOverGroundTrue',
       'navigation.speedOverGround',
       'navigation.speedThroughWater',
       'environment.wind.speedApparent',
@@ -582,6 +583,29 @@ describe('calculation metadata', function () {
     status.get('wind/groundWind')!.state.should.equal('active')
     status.get('wind/angleTrueWater')!.state.should.equal('active')
     status.get('wind/directionTrue')!.state.should.equal('fromCalculation')
+    status.get('wind/groundWindCog')!.state.should.equal('fromCalculation')
+  })
+
+  // A sailboat with GPS and a masthead wind sensor but no compass: auto
+  // mode falls back to Ground Wind from COG, which also feeds magnetic
+  // wind direction through the derived magnetic variation.
+  it('falls back to ground wind from COG on a boat without a compass', () => {
+    const sensors = new Set([
+      'navigation.position',
+      'navigation.courseOverGroundTrue',
+      'navigation.speedOverGround',
+      'environment.wind.speedApparent',
+      'environment.wind.angleApparent'
+    ])
+    const status = selectCalculations(calcs, {
+      providedElsewhere: (p) => sensors.has(p),
+      hasForeignValue: (p) => sensors.has(p),
+      hasValue: (p) => sensors.has(p)
+    })
+    status.get('wind/groundWindCog')!.state.should.equal('active')
+    status.get('wind/groundWind')!.state.should.equal('waiting')
+    status.get('wind/directionTrue')!.state.should.equal('waiting')
+    status.get('wind/directionMagnetic')!.state.should.equal('active')
   })
 
   // Without the offset, the transducer depth would equal the surface depth.
